@@ -58,10 +58,7 @@ export function usePhoneVoicePairing(options: {
 
   async function poll() {
     if (submitting) return;
-    if (!token.value) {
-      await ensureSession();
-      if (!token.value) return;
-    }
+    if (!token.value) return;
     try {
       const [pending, session] = await Promise.all([
         pullVoiceRemoteUtterances(token.value, getSpotlightJson),

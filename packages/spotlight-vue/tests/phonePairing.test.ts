@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  createVoiceRemoteSession,
   isWeChatInAppBrowser,
   voiceRemotePageDirectory,
   voiceRemotePageUrl,
@@ -36,5 +37,21 @@ describe("phone voice pairing helpers", () => {
     ).toBe(
       "https://ydjm.scxhgs.cn:19088/web/ydjm-construction-map/voice-remote.html?p=abc",
     );
+  });
+
+  it("rejects a successful response that contains no usable pairing token", async () => {
+    const postJson = async <T>() => ({ token: "  ", expiresAt: 0 }) as T;
+    await expect(createVoiceRemoteSession(postJson)).rejects.toThrow(
+      "Spotlight 没有返回手机配对码",
+    );
+  });
+
+  it("trims a valid pairing token before the QR URL is built", async () => {
+    const postJson = async <T>() =>
+      ({ token: "  session-token  ", expiresAt: 123 }) as T;
+    await expect(createVoiceRemoteSession(postJson)).resolves.toEqual({
+      token: "session-token",
+      expiresAt: 123,
+    });
   });
 });

@@ -30,7 +30,21 @@ export function voiceRemotePageUrl(
 export async function createVoiceRemoteSession(
   postJson: <T>(path: string, body: unknown) => Promise<T>,
 ): Promise<{ token: string; expiresAt: number }> {
-  return postJson("/v1/voice-remote/sessions", {});
+  const payload = await postJson<unknown>("/v1/voice-remote/sessions", {});
+  const token =
+    payload && typeof payload === "object" && "token" in payload &&
+    typeof payload.token === "string"
+      ? payload.token.trim()
+      : "";
+  if (!token) {
+    throw new Error("Spotlight 没有返回手机配对码，请检查连接后重试。");
+  }
+  const expiresAt =
+    payload && typeof payload === "object" && "expiresAt" in payload &&
+    typeof payload.expiresAt === "number"
+      ? payload.expiresAt
+      : 0;
+  return { token, expiresAt };
 }
 
 export async function pullVoiceRemoteUtterances(
