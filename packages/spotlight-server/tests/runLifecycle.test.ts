@@ -251,7 +251,12 @@ describe("run lifecycle across connections", () => {
 describe("Thread / Turn / Item lifecycle API", () => {
   it("streams voice sentences before completing a voice turn", async () => {
     const runs = manager(knowledgeDecision);
-    const app = await buildServer({ runManager: runs, projectId: "test-project" });
+    const origin = "https://map.example";
+    const app = await buildServer({
+      runManager: runs,
+      projectId: "test-project",
+      corsOrigin: [origin],
+    });
     try {
       const { userQuestion: _userQuestion, ...request } = runRequest(
         "介绍一下引大济岷",
@@ -272,7 +277,10 @@ describe("Thread / Turn / Item lifecycle API", () => {
       const stream = await app.inject({
         method: "GET",
         url: `/v1/turns/${turnId}/events`,
+        headers: { origin },
       });
+      expect(stream.headers["access-control-allow-origin"]).toBe(origin);
+      expect(stream.headers.vary).toContain("Origin");
       const lifecycleEvents = stream.body
         .split("\n")
         .filter((line) => line.startsWith("data: "))

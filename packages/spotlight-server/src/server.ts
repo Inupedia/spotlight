@@ -60,6 +60,20 @@ export interface BuildServerOptions {
   defaultModel?: string;
 }
 
+function startSse(reply: FastifyReply): void {
+  // Hijacked responses must forward headers set by Fastify hooks, including CORS.
+  reply.hijack();
+  for (const [name, value] of Object.entries(reply.getHeaders())) {
+    if (value !== undefined) reply.raw.setHeader(name, value);
+  }
+  reply.raw.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache, no-transform",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+  });
+}
+
 function writeSse(reply: FastifyReply, event: unknown, seq?: number): void {
   const id = seq === undefined ? "" : `id: ${seq}\n`;
   reply.raw.write(`${id}data: ${JSON.stringify(event)}\n\n`);
@@ -781,13 +795,7 @@ export async function buildServer(options: BuildServerOptions) {
           request.headers["last-event-id"],
           request.query?.lastEventId,
         );
-        reply.raw.writeHead(200, {
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache, no-transform",
-          Connection: "keep-alive",
-          "X-Accel-Buffering": "no",
-        });
-        reply.hijack();
+        startSse(reply);
         const projector = new SpotlightLifecycleProjector(
           stored.threadId,
           stored.id,
@@ -817,13 +825,7 @@ export async function buildServer(options: BuildServerOptions) {
       request.headers["last-event-id"],
       request.query?.lastEventId,
     );
-    reply.raw.writeHead(200, {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    });
-    reply.hijack();
+    startSse(reply);
     const projector = new SpotlightLifecycleProjector(
       state.sessionId ?? state.id,
       state.id,
@@ -944,13 +946,7 @@ export async function buildServer(options: BuildServerOptions) {
             : { code: "RUN_NOT_FOUND", message: "Run not found" },
         });
       }
-      reply.raw.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-      });
-      reply.hijack();
+      startSse(reply);
       let unsubscribe: (() => void) | null = null;
       let heartbeat: NodeJS.Timeout | null = null;
       const onEvent = (
