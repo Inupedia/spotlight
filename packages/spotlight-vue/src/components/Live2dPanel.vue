@@ -87,9 +87,12 @@
           <div v-if="phonePairQr" class="live2d-phone-qr" v-html="phonePairQr" />
           <p class="live2d-phone-status">
             {{
-              phoneConnected
-                ? "手机已连接，对着遥控器说话即可"
-                : "等待遥控器连接"
+              phonePairError ||
+              (!phonePairQr
+                ? "正在获取可用的配对码…"
+                : phoneConnected
+                  ? "手机已连接，对着遥控器说话即可"
+                  : "等待遥控器连接")
             }}
           </p>
         </div>
@@ -192,7 +195,7 @@ let typingTimer: number | null = null;
 let copiedTimer: number | null = null;
 
 const noticeText = computed(
-  () => props.voiceError.trim() || props.phonePairError.trim(),
+  () => props.voiceError.trim(),
 );
 
 const speechVisible = computed(() => {

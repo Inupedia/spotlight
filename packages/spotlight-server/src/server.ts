@@ -486,6 +486,7 @@ export async function buildServer(options: BuildServerOptions) {
   app.get<{ Params: { token: string } }>(
     "/v1/voice-remote/sessions/:token",
     async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
       const view = voiceRemote.publicView(request.params.token);
       if (!view) {
         return reply.status(404).send({
@@ -518,6 +519,7 @@ export async function buildServer(options: BuildServerOptions) {
   app.get<{ Params: { token: string } }>(
     "/v1/voice-remote/sessions/:token/pending",
     async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
       if (!voiceRemote.get(request.params.token)) {
         return reply.status(404).send({
           error: {

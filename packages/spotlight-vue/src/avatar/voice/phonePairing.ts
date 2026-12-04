@@ -44,6 +44,9 @@ export async function createVoiceRemoteSession(
     typeof payload.expiresAt === "number"
       ? payload.expiresAt
       : 0;
+  if (!Number.isFinite(expiresAt) || expiresAt <= 0) {
+    throw new Error("Spotlight 没有返回有效的配对期限，请重试。");
+  }
   return { token, expiresAt };
 }
 
