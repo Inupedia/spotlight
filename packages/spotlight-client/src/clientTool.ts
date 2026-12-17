@@ -21,6 +21,12 @@ export interface ClientToolSchemaOverride {
   output?: JsonSchemaV1;
 }
 
+export interface ClientToolExecutionContext {
+  /** Report incremental progress back to the server & thinking UI for long-running tools. */
+  reportProgress: (summary: string) => void;
+  signal?: AbortSignal;
+}
+
 export interface ClientToolOptions {
   /** Escape hatch for types the build plugin cannot safely infer. */
   schema?: ClientToolSchemaOverride;
@@ -39,6 +45,16 @@ export interface ClientToolOptions {
   namespace?: string;
   deferLoading?: boolean;
   resource?: FrontendToolDescriptorV1["resource"];
+  /**
+   * Precondition hook executed automatically before the tool handler runs
+   * (e.g. ensuring the host route/scene/tab is active so mutations are visible).
+   */
+  ensure?: () => void | Promise<void>;
+  /**
+   * Optional contextual predicate declaring whether this tool applies in the
+   * current UI context.
+   */
+  when?: (uiContext: Record<string, unknown>) => boolean;
 }
 
 export interface GeneratedClientToolMeta extends ClientToolOptions {
@@ -49,6 +65,7 @@ export interface GeneratedClientToolMeta extends ClientToolOptions {
 
 export type ClientToolHandler<TInput, TOutput> = (
   input: TInput,
+  ctx?: ClientToolExecutionContext,
 ) => TOutput | Promise<TOutput>;
 
 export type ClientTool<TInput = never, TOutput = unknown> = ClientToolHandler<
@@ -172,9 +189,24 @@ export function createClientToolRegistry(tools: readonly ClientTool[]) {
     has(name: string): boolean {
       return byName.has(name);
     },
-    async execute(name: string, input: unknown): Promise<unknown> {
+    getAvailableToolNames(uiContext: Record<string, unknown> = {}): string[] {
+      const available: string[] = [];
+      for (const [name, tool] of byName.entries()) {
+        const when = tool[CLIENT_TOOL_META].when;
+        if (!when || when(uiContext)) {
+          available.push(name);
+        }
+      }
+      return available;
+    },
+    async execute(
+      name: string,
+      input: unknown,
+      ctx?: ClientToolExecutionContext,
+    ): Promise<unknown> {
       const tool = byName.get(name);
       if (!tool) throw new Error(`Client tool is not registered: ${name}`);
+      const meta = tool[CLIENT_TOOL_META];
       const descriptor = getClientToolDescriptor(tool);
       const inputValidation = validateJsonSchemaValue(
         input,
@@ -187,9 +219,15 @@ export function createClientToolRegistry(tools: readonly ClientTool[]) {
           inputValidation.issues,
         );
       }
-      const rawOutput = await (
-        tool as unknown as ClientToolHandler<unknown, unknown>
-      )(input);
+      if (meta.ensure) {
+        await meta.ensure();
+      }
+      const rawOutput = ctx
+        ? await (tool as unknown as ClientToolHandler<unknown, unknown>)(
+            input,
+            ctx,
+          )
+        : await (tool as unknown as ClientToolHandler<unknown, unknown>)(input);
       // JavaScript `void` handlers resolve to undefined, which cannot cross
       // the JSON tool boundary. The Vite tool metadata maps `void` to the
       // JSON Schema `null` type, so normalize it before output validation.
@@ -215,9 +253,12 @@ export function createClientToolRegistry(tools: readonly ClientTool[]) {
     async executeResult(
       name: string,
       input: unknown,
+      ctx?: ClientToolExecutionContext,
     ): Promise<SpotlightToolResultEnvelope> {
       try {
-        return normalizeSpotlightToolOutput(await this.execute(name, input));
+        return normalizeSpotlightToolOutput(
+          await this.execute(name, input, ctx),
+        );
       } catch (error) {
         const validation =
           error instanceof SpotlightToolValidationError ? error : null;

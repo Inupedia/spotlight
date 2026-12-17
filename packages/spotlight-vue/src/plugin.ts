@@ -117,6 +117,7 @@ export const SpotlightVue = {
     installedAppClient = createSpotlightAppClient({
       serverUrl: config.serverUrl,
       apiKey: config.apiKey,
+      getAuthToken: config.getAuthToken,
       projectId: config.projectId,
       clientInfo: {
         name: "spotlight-vue",

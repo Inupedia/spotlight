@@ -41,7 +41,12 @@ export async function ensureHostToolsManifest(signal?: AbortSignal) {
 export async function executeRemoteHostTool(
   call: RemoteToolCall,
   api: HandlerApi,
-  options: { allowedHostNames: Set<string>; hostEffect?: HostToolEffect },
+  options: {
+    allowedHostNames: Set<string>;
+    hostEffect?: HostToolEffect;
+    onProgress?: (summary: string) => void;
+    signal?: AbortSignal;
+  },
 ): Promise<ToolResult<unknown>> {
   const registry = getSpotlightClientTools();
 
@@ -55,7 +60,16 @@ export async function executeRemoteHostTool(
     };
   }
   try {
-    const result = await registry.executeResult(call.name, call.input);
+    const result = await registry.executeResult(
+      call.name,
+      call.input,
+      options.onProgress || options.signal
+        ? {
+            reportProgress: (summary) => options.onProgress?.(summary),
+            signal: options.signal,
+          }
+        : undefined,
+    );
     if (!result.success) {
       return {
         success: false,

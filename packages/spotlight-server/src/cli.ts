@@ -101,11 +101,23 @@ export async function main(): Promise<void> {
   const projectConfigPath = required(process.env, "SPOTLIGHT_PROJECT_CONFIG");
   const project = await loadProjectPack(projectConfigPath);
   const { modelConfig, routerConfig } = resolveModelConfigs();
+  const allowedModels = new Set(
+    (process.env.SPOTLIGHT_ALLOWED_MODELS ?? "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean),
+  );
   const memory = createMemoryRuntime(process.env.SPOTLIGHT_DATABASE_URL);
   await memory.setup();
   const durableState = new SpotlightDurableState(
     process.env.SPOTLIGHT_STATE_DIR?.trim() || ".spotlight/state",
   );
+  const softTimeoutMs = Number(
+    process.env.SPOTLIGHT_KNOWLEDGE_SOFT_TIMEOUT_MS ?? 0,
+  );
+  if (Number.isFinite(softTimeoutMs) && softTimeoutMs > 0) {
+    project.knowledgeSoftTimeoutMs = softTimeoutMs;
+  }
   const manager = new RunManager({
     project,
     model: createAgentModel(modelConfig),
@@ -113,15 +125,31 @@ export async function main(): Promise<void> {
       namedTargetCatalogs: project.namedTargetCatalogs,
     }),
     modelsForRun: (modelId) => {
-      if (!modelId.trim() || modelId.length > 200) {
+      const normalizedId = modelId.trim();
+      if (!normalizedId || normalizedId.length > 200) {
         throw new Error("Invalid model selection");
       }
+      if (
+        allowedModels.size > 0 &&
+        normalizedId !== modelConfig.model &&
+        !allowedModels.has(normalizedId)
+      ) {
+        throw new Error(`Model is not in SPOTLIGHT_ALLOWED_MODELS: ${normalizedId}`);
+      }
+      if (
+        allowedModels.size === 0 &&
+        cachedModelCatalog &&
+        normalizedId !== modelConfig.model &&
+        !cachedModelCatalog.models.some((entry) => entry.id === normalizedId)
+      ) {
+        throw new Error(`Model is not available in provider catalog: ${normalizedId}`);
+      }
       return {
-        model: createAgentModel({ ...modelConfig, model: modelId }),
+        model: createAgentModel({ ...modelConfig, model: normalizedId }),
         router: new LangChainIntentRouter(
           createRouterModel({
             ...routerConfig,
-            model: routerConfig.routerModel ?? modelId,
+            model: routerConfig.routerModel ?? normalizedId,
           }),
           { namedTargetCatalogs: project.namedTargetCatalogs },
         ),
@@ -133,6 +161,8 @@ export async function main(): Promise<void> {
     hostActionTimeoutMs: Number(
       process.env.SPOTLIGHT_HOST_ACTION_TIMEOUT_MS ?? 30_000,
     ),
+    enforceServerApprovals:
+      process.env.SPOTLIGHT_ENFORCE_SERVER_APPROVALS === "true",
   });
   const app = await buildServer({
     runManager: manager,
@@ -141,6 +171,10 @@ export async function main(): Promise<void> {
       .split(",")
       .map((item) => item.trim())
       .filter(Boolean),
+    jwtSecret: process.env.SPOTLIGHT_JWT_SECRET?.trim() || undefined,
+    requireAuth:
+      process.env.NODE_ENV === "production" &&
+      process.env.SPOTLIGHT_ALLOW_UNAUTHENTICATED !== "true",
     corsOrigin: parseCorsOrigin(process.env.CORS_ORIGIN),
     uiPrompts: project.uiPrompts,
     modelCatalog: async () => {
@@ -159,6 +193,7 @@ export async function main(): Promise<void> {
     capabilitySessionTtlMs: Number(
       process.env.SPOTLIGHT_CAPABILITY_SESSION_TTL_MS ?? 24 * 60 * 60_000,
     ),
+    projectRoutes: project.registerRoutes,
   });
   await app.listen({
     host: process.env.HOST ?? "0.0.0.0",

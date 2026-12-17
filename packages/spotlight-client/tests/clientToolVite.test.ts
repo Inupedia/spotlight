@@ -21,10 +21,42 @@ describe("spotlightClientTools", () => {
     expect(result?.code).toContain('"videoId":{"type":"string"}');
   });
 
+  it("infers local type aliases, interfaces, numeric unions, utility types, and (input, ctx) handlers", () => {
+    const source = `
+      import { defineClientTool, type ClientToolExecutionContext } from "@inupedia/spotlight-client";
+      type SceneLevel = 1 | 2 | 3;
+      interface VideoInput {
+        videoId: string;
+        level?: SceneLevel;
+      }
+      /** Open video. */
+      export const openVideo = defineClientTool(
+        async (input: Partial<VideoInput>, ctx?: ClientToolExecutionContext): Promise<void> => {
+          ctx?.reportProgress("opening");
+        },
+      );
+    `;
+    const descriptors: Array<Record<string, unknown>> = [];
+    const result = transformSpotlightClientTools(
+      source,
+      "/app/src/tools/video.ts",
+      (descriptor) => descriptors.push(descriptor),
+    );
+    expect(result?.code).toContain('name:"openVideo"');
+    expect(descriptors[0]?.inputSchema).toEqual({
+      type: "object",
+      properties: {
+        videoId: { type: "string" },
+        level: { type: "integer", enum: [1, 2, 3] },
+      },
+      additionalProperties: false,
+    });
+  });
+
   it("fails unsupported inferred types with an escape-hatch message", () => {
     const source = `
       import { defineClientTool } from "@inupedia/spotlight-client";
-      type VideoInput = { videoId: string };
+      type VideoInput = { startAt: Date };
       /** Open video. */
       export const openVideo = defineClientTool(async (input: VideoInput) => {});
     `;

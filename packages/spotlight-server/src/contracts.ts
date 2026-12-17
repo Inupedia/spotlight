@@ -1,8 +1,10 @@
+import type { FastifyInstance } from "fastify";
 import type {
   AgentUiContext,
   CreateRunRequest,
   FrontendToolDescriptorV1,
   HostToolResultRequest,
+  ToolExecutionTargetV1,
 } from "@inupedia/spotlight-protocol";
 import type { ClientToolInputNormalizationRemoval } from "./tools.js";
 
@@ -65,6 +67,7 @@ export interface SpotlightToolCallInfo {
   name: string;
   input: Record<string, unknown>;
   displayName: string;
+  target?: ToolExecutionTargetV1;
 }
 
 export type SpotlightKnowledgeToolStreamEvent =
@@ -95,14 +98,21 @@ export interface KnowledgeQuery {
   onToolEvent?: (event: SpotlightKnowledgeToolStreamEvent) => void;
 }
 
+export interface ProviderReadinessCheck {
+  ok: boolean;
+  detail?: string;
+}
+
 export interface KnowledgeProvider {
   readonly id: string;
   search(input: KnowledgeQuery): Promise<KnowledgeEvidence[]>;
+  checkReady?(signal?: AbortSignal): Promise<ProviderReadinessCheck>;
 }
 
 export interface WebSearchProvider {
   readonly id: string;
   search(input: KnowledgeQuery): Promise<KnowledgeEvidence[]>;
+  checkReady?(signal?: AbortSignal): Promise<ProviderReadinessCheck>;
 }
 
 export type ServerToolDomain = "knowledge" | "web" | "project";
@@ -146,6 +156,18 @@ export interface ProjectPack {
    * names and aliases deterministic.
    */
   namedTargetCatalogs?: SpotlightNamedTargetCatalog[];
+  /** Soft timeout for slow knowledge providers before falling back to web search. */
+  knowledgeSoftTimeoutMs?: number;
+  /** Project-specific Fastify route extension hook (e.g. custom media relays or webhooks). */
+  registerRoutes?: (app: FastifyInstance) => void | Promise<void>;
+}
+
+export interface RunAuthContext {
+  subjectId?: string;
+  tenantId?: string;
+  roles?: string[];
+  rawToken?: string;
+  mode: "jwt" | "api_key" | "unauthenticated";
 }
 
 export interface HostActionCall {
@@ -170,6 +192,8 @@ export interface RunContext {
   project: ProjectPack;
   host: HostActionBridge;
   signal: AbortSignal;
+  /** Verified server-side auth context available to server data tools. */
+  auth?: RunAuthContext;
   /**
    * Latest observation of the browser UI. Seeded from the run request and
    * refreshed after every host call, so callers must read it at the moment they

@@ -10,7 +10,10 @@ import {
   toolCallLimitMiddleware,
   toolRetryMiddleware,
 } from "langchain";
-import type { FrontendToolDescriptorV1 } from "@inupedia/spotlight-protocol";
+import {
+  validateJsonSchemaValue,
+  type FrontendToolDescriptorV1,
+} from "@inupedia/spotlight-protocol";
 import type {
   IntentDecision,
   RunContext,
@@ -74,6 +77,7 @@ import {
   assistantUpdate,
   compactText,
   finalAgentText,
+  messageText,
   RuntimeState,
 } from "./state.js";
 import {
@@ -83,6 +87,132 @@ import {
 import type { SpotlightGraphOptions } from "./types.js";
 import { resolveGatherSources } from "../knowledgeSource.js";
 import { rewriteSpokenBriefing } from "./voiceBriefing.js";
+
+function extractUsageMetadata(
+  value: unknown,
+): { inputTokens?: number; outputTokens?: number; totalTokens?: number } | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const usage = (record.usage_metadata ??
+    (record.response_metadata as Record<string, unknown> | undefined)
+      ?.tokenUsage ??
+    (record.response_metadata as Record<string, unknown> | undefined)
+      ?.usage) as Record<string, unknown> | undefined;
+  if (!usage || typeof usage !== "object") return null;
+  const inputTokens =
+    typeof usage.input_tokens === "number"
+      ? usage.input_tokens
+      : typeof usage.promptTokens === "number"
+        ? usage.promptTokens
+        : typeof usage.prompt_tokens === "number"
+          ? usage.prompt_tokens
+          : undefined;
+  const outputTokens =
+    typeof usage.output_tokens === "number"
+      ? usage.output_tokens
+      : typeof usage.completionTokens === "number"
+        ? usage.completionTokens
+        : typeof usage.completion_tokens === "number"
+          ? usage.completion_tokens
+          : undefined;
+  const totalTokens =
+    typeof usage.total_tokens === "number"
+      ? usage.total_tokens
+      : typeof usage.totalTokens === "number"
+        ? usage.totalTokens
+        : undefined;
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    totalTokens === undefined
+  ) {
+    return null;
+  }
+  return { inputTokens, outputTokens, totalTokens };
+}
+
+function reportAgentResultUsage(
+  result: unknown,
+  options: SpotlightGraphOptions,
+): void {
+  if (!options.onUsage || !result || typeof result !== "object") return;
+  const messages = (result as { messages?: unknown[] }).messages;
+  if (Array.isArray(messages)) {
+    for (const msg of messages) {
+      const usage = extractUsageMetadata(msg);
+      if (usage) options.onUsage(usage);
+    }
+    return;
+  }
+  const usage = extractUsageMetadata(result);
+  if (usage) options.onUsage(usage);
+}
+
+async function synthesizeModelReply(
+  messages: unknown[],
+  config: LangGraphRunnableConfig | undefined,
+  options: SpotlightGraphOptions,
+): Promise<string> {
+  const model = options.model as unknown as {
+    invoke: (m: unknown[], c?: LangGraphRunnableConfig) => Promise<unknown>;
+    stream?: (
+      m: unknown[],
+      c?: LangGraphRunnableConfig,
+    ) => Promise<AsyncIterable<unknown>>;
+  };
+  if (options.onAssistantDelta && typeof model.stream === "function") {
+    let streamed = "";
+    let lastUsage: ReturnType<typeof extractUsageMetadata> = null;
+    try {
+      const chunks = await model.stream(messages, config);
+      for await (const chunk of chunks) {
+        const delta = messageText(chunk as Parameters<typeof messageText>[0]);
+        if (delta) {
+          streamed += delta;
+          options.onAssistantDelta(delta);
+        }
+        const usage = extractUsageMetadata(chunk);
+        if (usage) lastUsage = usage;
+      }
+      if (lastUsage) options.onUsage?.(lastUsage);
+      return streamed;
+    } catch {
+      if (streamed.trim()) return streamed;
+      // Fall through to non-streaming invoke when a mock/provider lacks stream support.
+    }
+  }
+  const result = await model.invoke(messages, config);
+  reportAgentResultUsage(result, options);
+  return finalAgentText(result as Parameters<typeof finalAgentText>[0]);
+}
+
+function withSoftTimeoutSignal(
+  parentSignal: AbortSignal,
+  timeoutMs: number | undefined,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!timeoutMs || timeoutMs <= 0) {
+    return { signal: parentSignal, cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error(`Knowledge soft timeout after ${timeoutMs}ms`)),
+    timeoutMs,
+  );
+  timer.unref();
+  const onParentAbort = () => controller.abort(parentSignal.reason);
+  if (parentSignal.aborted) {
+    controller.abort(parentSignal.reason);
+  } else {
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
 
 function knowledgeToolCall(
   name: string,
@@ -94,6 +224,7 @@ function knowledgeToolCall(
     name,
     input,
     displayName,
+    target: "server",
   };
 }
 
@@ -210,51 +341,59 @@ function buildGatherSubgraph(
       ) {
         return { evidenceBundle: emptyEvidenceBundle() };
       }
-      return {
-        evidenceBundle: await invokeProviderSearch(
-          config,
-          options,
-          context,
-          "知识库",
-          "project_knowledge_search",
-          "检索项目知识库",
-          (query) =>
-            provider.search({
-              query,
-              projectId: context.project.projectId,
-              sessionId: context.request.sessionId ?? context.runId,
-              signal: context.signal,
-              onToolEvent: (event) => {
-                if (event.type === "start") {
+      const soft = withSoftTimeoutSignal(
+        context.signal,
+        options.knowledgeSoftTimeoutMs ?? context.project.knowledgeSoftTimeoutMs,
+      );
+      try {
+        return {
+          evidenceBundle: await invokeProviderSearch(
+            config,
+            options,
+            context,
+            "知识库",
+            "project_knowledge_search",
+            "检索项目知识库",
+            (query) =>
+              provider.search({
+                query,
+                projectId: context.project.projectId,
+                sessionId: context.request.sessionId ?? context.runId,
+                signal: soft.signal,
+                onToolEvent: (event) => {
+                  if (event.type === "start") {
+                    emitTool(config, options, {
+                      type: "tool_start",
+                      call: { ...event.call, target: "server" },
+                    });
+                    return;
+                  }
+                  if (event.type === "progress") {
+                    emitTool(config, options, {
+                      type: "tool_progress",
+                      call: { ...event.call, target: "server" },
+                      summary: event.summary,
+                    });
+                    return;
+                  }
                   emitTool(config, options, {
-                    type: "tool_start",
-                    call: event.call,
+                    type: "tool_result",
+                    result: {
+                      call: { ...event.call, target: "server" },
+                      success: event.success,
+                      summary: event.summary,
+                      output: event.output,
+                      error: event.error,
+                    },
                   });
-                  return;
-                }
-                if (event.type === "progress") {
-                  emitTool(config, options, {
-                    type: "tool_progress",
-                    call: event.call,
-                    summary: event.summary,
-                  });
-                  return;
-                }
-                emitTool(config, options, {
-                  type: "tool_result",
-                  result: {
-                    call: event.call,
-                    success: event.success,
-                    summary: event.summary,
-                    output: event.output,
-                    error: event.error,
-                  },
-                });
-              },
-            }),
-          state.question,
-        ),
-      };
+                },
+              }),
+            state.question,
+          ),
+        };
+      } finally {
+        soft.cleanup();
+      }
     })
     .addNode("provider_web", async (state, config) => {
       const provider = context.project.webSearchProvider;
@@ -288,7 +427,16 @@ function buildGatherSubgraph(
         return { evidenceBundle: emptyEvidenceBundle() };
       }
       let bundle = emptyEvidenceBundle();
-      for (const item of serverReads) {
+      const queryCompatible = serverReads.filter(
+        (item) =>
+          validateJsonSchemaValue({ query: state.question }, item.schema).valid,
+      );
+      const structuredReads = serverReads.filter(
+        (item) =>
+          !validateJsonSchemaValue({ query: state.question }, item.schema).valid,
+      );
+
+      for (const item of queryCompatible) {
         const source = `服务端工具“${item.name}”`;
         const call = knowledgeToolCall(
           item.name,
@@ -345,9 +493,124 @@ function buildGatherSubgraph(
           );
         }
       }
+
+      if (structuredReads.length > 0 && typeof options.model.bindTools === "function") {
+        const serverAgentTools = structuredReads.map((item) => {
+          const source = `服务端工具“${item.name}”`;
+          let activeCall: SpotlightToolCallInfo | null = null;
+          return createServerLangChainTool(item, context, {
+            onStart: (input) => {
+              activeCall = knowledgeToolCall(
+                item.name,
+                item.description || item.name,
+                input,
+              );
+              emitTool(config, options, { type: "tool_start", call: activeCall });
+            },
+            onComplete: (input, output) => {
+              const call =
+                activeCall ??
+                knowledgeToolCall(item.name, item.description || item.name, input);
+              const summary = `${source}已完成（${toolInputSummary(input)}，${toolOutputSummary(output)}）。`;
+              emitTool(config, options, {
+                type: "tool_result",
+                result: { call, success: true, summary, output },
+              });
+              bundle = mergeEvidenceBundles(
+                bundle,
+                evidenceFromSource({
+                  source,
+                  items: [
+                    {
+                      content:
+                        typeof output === "string"
+                          ? output
+                          : JSON.stringify(output),
+                      title: item.name,
+                    },
+                  ],
+                  summary,
+                  attempted: true,
+                  completed: true,
+                }),
+              );
+            },
+            onError: (input, error) => {
+              const call =
+                activeCall ??
+                knowledgeToolCall(item.name, item.description || item.name, input);
+              emitTool(config, options, {
+                type: "tool_result",
+                result: {
+                  call,
+                  success: false,
+                  summary: `${source}调用失败。`,
+                  error: toolErrorMessage(error),
+                },
+              });
+              bundle = mergeEvidenceBundles(
+                bundle,
+                evidenceFromSource({
+                  source,
+                  summary: `${source}已尝试调用，但未取得可用结果。`,
+                  attempted: true,
+                  failed: true,
+                }),
+              );
+            },
+          });
+        });
+        try {
+          const readAgent = createAgent({
+            model: options.model,
+            tools: serverAgentTools,
+            systemPrompt: [
+              "You select read-only server data tools only when strictly relevant to the user question.",
+              "Provide arguments matching each tool's exact JSON Schema. If no listed tool is relevant or required arguments are absent, reply briefly without calling any tool.",
+            ].join("\n"),
+            middleware: [toolCallLimitMiddleware({ runLimit: 3 })],
+          });
+          const res = await readAgent.invoke({ messages: state.messages }, config);
+          reportAgentResultUsage(res, options);
+        } catch {
+          // Non-fatal: continue with whatever evidence was collected.
+        }
+      }
+
       return { evidenceBundle: bundle };
     })
-    .addNode("gather_join", async () => ({}))
+    .addNode("gather_join", async (state, config) => {
+      // Automatic knowledge -> web fallback when knowledge produced no usable evidence.
+      const webProvider = context.project.webSearchProvider;
+      const evidence = state.evidenceBundle ?? emptyEvidenceBundle();
+      if (
+        state.lane === "knowledge" &&
+        webProvider &&
+        evidence.items.length === 0 &&
+        evidence.attemptedSources.includes("知识库") &&
+        !evidence.attemptedSources.includes("联网搜索")
+      ) {
+        return {
+          evidenceBundle: await invokeProviderSearch(
+            config,
+            options,
+            context,
+            "联网搜索",
+            "web_search",
+            "联网搜索（知识库兜底）",
+            (query) =>
+              webProvider.search({
+                query,
+                projectId: context.project.projectId,
+                sessionId: context.request.sessionId ?? context.runId,
+                signal: context.signal,
+              }),
+            state.question,
+          ),
+        };
+      }
+      return {};
+    })
     .addEdge(START, "gather_enter")
     .addEdge("gather_enter", "provider_knowledge")
     .addEdge("gather_enter", "provider_web")
@@ -364,7 +627,12 @@ export function compileSpotlightWorkflow(
   options: SpotlightGraphOptions,
 ) {
   const clientTools = context.request.clientToolManifest?.tools ?? [];
-  const runSkills = prepareRunSkills(context.request.skills, clientTools);
+  const serverToolNames = context.project.serverTools.map((item) => item.name);
+  const runSkills = prepareRunSkills(
+    context.request.skills,
+    clientTools,
+    serverToolNames,
+  );
   const skillBoundClientTools = actionToolsAllowedBySkills(
     clientTools,
     runSkills,
@@ -524,6 +792,7 @@ export function compileSpotlightWorkflow(
           "knowledge_agent_done",
           `已根据本次注册的 ${runSkills.length} 个 Skill 和 ${clientTools.length} 个页面 Tool 生成能力说明。`,
         );
+        options.onAssistantFinal?.(reply);
         return { ...assistantUpdate(reply), invokedClientTools: [] };
       }
       const memoryReadEnabled = isMemoryReadEnabled(context.request);
@@ -542,6 +811,7 @@ export function compileSpotlightWorkflow(
           "knowledge_agent_done",
           "个人长期记忆中没有可用于回答的内容；未调用模型、知识库、联网搜索或页面 Tool。",
         );
+        options.onAssistantFinal?.(reply);
         return { ...assistantUpdate(reply), invokedClientTools: [] };
       }
       const evidence = state.evidenceBundle ?? emptyEvidenceBundle();
@@ -556,8 +826,12 @@ export function compileSpotlightWorkflow(
           observedPrompt: observedPrompt(),
           messages: state.messages,
         });
-      const result = await options.model.invoke(synthesizeMessages, config);
-      let reply = finalAgentText(result) || fallbackReplyFromEvidence(evidence);
+      const streamedReply = await synthesizeModelReply(
+        synthesizeMessages,
+        config,
+        options,
+      );
+      let reply = streamedReply || fallbackReplyFromEvidence(evidence);
       reply = reply.trim() || fallbackReplyFromEvidence(evidence);
       const usedKnowledgeSkills = runSkills.filter((skill) =>
         state.decision.matchedSkillNames?.includes(skill.name),
@@ -580,6 +854,7 @@ export function compileSpotlightWorkflow(
               : "本轮未调用项目知识库、联网搜索或服务端资料工具；回答仅依据模型与当前项目上下文生成。"
         }`,
       );
+      options.onAssistantFinal?.(reply);
       return { ...assistantUpdate(reply), invokedClientTools: [] };
     })
     .addNode("decide", async (state, config) => {
@@ -671,8 +946,10 @@ export function compileSpotlightWorkflow(
               }),
           }) as StructuredToolInterface;
           const output = await tool.invoke(input);
+          const reply = actionReplyFromToolOutput(descriptor, output);
+          options.onAssistantFinal?.(reply);
           return {
-            ...assistantUpdate(actionReplyFromToolOutput(descriptor, output)),
+            ...assistantUpdate(reply),
             invokedClientTools: invoked,
           };
         }
@@ -690,6 +967,22 @@ export function compileSpotlightWorkflow(
         };
       }
 
+      const inlineSkills =
+        initiallyMatchedSkills.length > 0 && initiallyMatchedSkills.length <= 2;
+      const inlinedSkillBlock = inlineSkills
+        ? initiallyMatchedSkills
+            .map((skill) =>
+              [
+                `### Skill: ${skill.displayName ?? skill.name} (${skill.name})`,
+                skill.description,
+                skill.skillInstructionBody ?? "",
+                skill.skillPackAppendix ?? "",
+              ]
+                .filter(Boolean)
+                .join("\n"),
+            )
+            .join("\n\n")
+        : "";
       const matchedSkillPaths = initiallyMatchedSkills.map(
         (skill) => `/skills/${canonicalSkillName(skill.name)}/SKILL.md`,
       );
@@ -713,9 +1006,11 @@ export function compileSpotlightWorkflow(
             }),
         }),
       );
-      const skillRuntime = createAgentSkillsRuntime(
-        initiallyMatchedSkills.length > 0 ? initiallyMatchedSkills : runSkills,
-      );
+      const skillRuntime = inlineSkills
+        ? null
+        : createAgentSkillsRuntime(
+            initiallyMatchedSkills.length > 0 ? initiallyMatchedSkills : runSkills,
+          );
       const executor = createAgent({
         model: options.model,
         tools,
@@ -724,14 +1019,14 @@ export function compileSpotlightWorkflow(
           "Execute only the explicit user-requested action with the provided client tools.",
           "Use one tool when sufficient. Use a short ordered sequence only when the selected Skill explicitly requires prerequisite steps.",
           "Never substitute another tool or infer a missing target. If arguments are missing, ask one concise question.",
-          "Use the Skills system to load the relevant consumer Skill before choosing a workflow. A Skill never grants a tool; only the provided tools can execute.",
-          "MANDATORY: Before calling any client tool, call read_file for the relevant SKILL.md and follow its complete instructions.",
           "For an explicit or Skill-matched request, do not answer with a textual confirmation unless the required client tool has completed successfully.",
-          matchedSkillPaths.length > 0
-            ? `The router matched these Skills. Read one of these files first: ${matchedSkillPaths.join(", ")}`
-            : "Choose the relevant Skill from the Skills System, read its SKILL.md, then execute the requested client tool.",
+          inlineSkills
+            ? `Matched Skill instructions (already loaded in full — call the required client tool directly without read_file):\n${inlinedSkillBlock}`
+            : matchedSkillPaths.length > 0
+              ? `Use the Skills system to read one of these files first: ${matchedSkillPaths.join(", ")}`
+              : "Choose the relevant Skill from the Skills System, read its SKILL.md, then execute the requested client tool.",
           state.decision.requestedToolNames.length === 1
-            ? `The router selected the only allowed client tool: ${state.decision.requestedToolNames[0]}.`
+            ? `The router selected primary client tool: ${state.decision.requestedToolNames[0]}.`
             : "",
           state.decision.requestedToolInput
             ? `The router extracted these schema-shaped arguments from the user message: ${JSON.stringify(state.decision.requestedToolInput)}. Use them for the selected tool unless they conflict with the Skill or tool schema.`
@@ -741,20 +1036,27 @@ export function compileSpotlightWorkflow(
             : "",
           sessionPrompt,
           context.project.systemPrompt ?? "",
-        ].join("\n"),
+        ]
+          .filter(Boolean)
+          .join("\n"),
         middleware: [
-          ...skillRuntime.middleware,
+          ...(skillRuntime ? skillRuntime.middleware : []),
           observationMiddleware(observedPrompt),
           ...conversationMemoryMiddleware(options.model),
           toolCallLimitMiddleware({ runLimit: 6 }),
         ],
       });
       const result = await executor.invoke(
-        { messages: state.messages, files: skillRuntime.files },
+        skillRuntime
+          ? { messages: state.messages, files: skillRuntime.files }
+          : { messages: state.messages },
         config,
       );
+      reportAgentResultUsage(result, options);
+      const reply = finalAgentText(result);
+      options.onAssistantFinal?.(reply);
       return {
-        ...assistantUpdate(finalAgentText(result)),
+        ...assistantUpdate(reply),
         invokedClientTools: invoked,
       };
     })
@@ -844,6 +1146,7 @@ export function compileSpotlightWorkflow(
         ],
       });
       const result = await agent.invoke({ messages: state.messages }, config);
+      reportAgentResultUsage(result, options);
       const reply = finalAgentText(result);
       emitPhase(
         config,
@@ -851,12 +1154,14 @@ export function compileSpotlightWorkflow(
         "knowledge_agent_done",
         "已处理用户的记忆请求。",
       );
+      options.onAssistantFinal?.(reply);
       return { ...assistantUpdate(reply), invokedClientTools: [] };
     })
     .addNode("clarify", async () => {
       const reply =
         context.project.clarificationPrompt ??
         "我还不能安全地确定你要执行的操作或目标，请明确说要打开、关闭、播放或切换什么。";
+      options.onAssistantFinal?.(reply);
       return { ...assistantUpdate(reply), invokedClientTools: [] };
     })
     .addNode("voice_briefing", async (state, config) => {

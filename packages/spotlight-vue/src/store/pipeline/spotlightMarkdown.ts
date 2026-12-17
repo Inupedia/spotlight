@@ -1,27 +1,29 @@
-type PrettierMarkdownModules = {
-  prettier: typeof import("prettier/standalone");
-  markdownPlugin: typeof import("prettier/plugins/markdown");
-};
-
-let prettierMarkdownModules: Promise<PrettierMarkdownModules> | null = null;
-
-function loadPrettierMarkdown(): Promise<PrettierMarkdownModules> {
-  prettierMarkdownModules ??= Promise.all([
-    import("prettier/standalone"),
-    import("prettier/plugins/markdown"),
-  ]).then(([prettier, markdownPlugin]) => ({ prettier, markdownPlugin }));
-  return prettierMarkdownModules;
-}
-
-/** LLM 常把标题/列表/表格粘在一行；在 prettier 前做轻量拆分。 */
+/**
+ * Pure-JS Markdown preprocessor and lightweight formatter for LLM knowledge answers.
+ * Avoids pulling Prettier standalone (~2MB+) into browser bundles while repairing
+ * common LLM glue issues (inline headings, glued lists, shattered tables).
+ */
 export function preprocessKnowledgeMarkdown(text: string): string {
   if (!text.trim()) return text;
 
-  let output = text.replace(/\r\n/g, "\n");
+  const normalized = text.replace(/\r\n/g, "\n");
+  // Split around fenced code blocks so code contents are never altered.
+  const segments = normalized.split(/(```[\s\S]*?```)/g);
+  const processed = segments.map((segment, index) => {
+    if (index % 2 === 1) return segment;
+    return preprocessProseSegment(segment);
+  });
+
+  return processed.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function preprocessProseSegment(segment: string): string {
+  let output = segment;
 
   output = output.replace(/(#{1,6}\s+[^\n#|]+?)(#{1,6}\s)/g, "$1\n\n$2");
   output = output.replace(/([\u4e00-\u9fa5）】>])(#{1,6})(?=\S)/g, "$1\n\n$2");
   output = output.replace(/^(#{1,6})(\d+[.)、])/gm, "$1 $2");
+  output = output.replace(/^(#{1,6})([^\s#])/gm, "$1 $2");
   output = output.replace(/^-(?![-])(\S)/gm, "- $1");
   output = output.replace(
     /(?<=[\d.km座处）%)kW#])-(?=[\u4e00-\u9fa5])/g,
@@ -34,8 +36,44 @@ export function preprocessKnowledgeMarkdown(text: string): string {
     .join("\n");
 
   output = repairShatteredTableSeparators(output);
+  output = normalizeBlockSpacing(output);
 
-  return output.replace(/\n{3,}/g, "\n\n").trim();
+  return output;
+}
+
+function normalizeBlockSpacing(text: string): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    const prev = out.length > 0 ? out[out.length - 1]!.trim() : "";
+
+    // Ensure a blank line before headings when preceded by prose.
+    if (/^#{1,6}\s/.test(trimmed) && prev !== "" && !/^#{1,6}\s/.test(prev)) {
+      out.push("");
+    }
+
+    // Ensure a blank line before a markdown table starts when preceded by prose.
+    if (
+      /^\|.*\|$/.test(trimmed) &&
+      prev !== "" &&
+      !/^\|.*\|$/.test(prev)
+    ) {
+      out.push("");
+    }
+
+    out.push(line.replace(/[ \t]+$/g, ""));
+
+    // Ensure a blank line after headings if next line is non-empty.
+    const next = i + 1 < lines.length ? lines[i + 1]!.trim() : "";
+    if (/^#{1,6}\s/.test(trimmed) && next !== "") {
+      out.push("");
+    }
+  }
+
+  return out.join("\n");
 }
 
 function splitGluedTablePrefix(line: string): string {
@@ -114,20 +152,7 @@ export async function formatSpotlightKnowledgeMarkdown(
   text: string,
 ): Promise<string> {
   const preprocessed = preprocessKnowledgeMarkdown(text);
-  if (!preprocessed) return "";
-
-  try {
-    const { prettier, markdownPlugin } = await loadPrettierMarkdown();
-    return (
-      await prettier.format(preprocessed, {
-        parser: "markdown",
-        plugins: [markdownPlugin],
-        proseWrap: "preserve",
-      })
-    ).trim();
-  } catch {
-    return preprocessed;
-  }
+  return preprocessed ? preprocessed.trim() : "";
 }
 
 /** 保留入口：预览统一走 SpotlightMarkdownPreview，无需重复挂 markdown-it 规则。 */

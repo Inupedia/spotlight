@@ -51,6 +51,7 @@ export type SpotlightConfig = SpotlightClientConfig & {
     sceneLevel: number | null | undefined;
     smallTab?: string | null;
     activeTarget?: string | null;
+    [key: string]: unknown;
   }) => string[];
 };
 

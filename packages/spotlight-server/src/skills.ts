@@ -16,12 +16,22 @@ function compact(value: string | undefined, max: number): string | undefined {
     : `${normalized.slice(0, max - 1)}…`;
 }
 
-/** Validate consumer-owned Skills and bind their tool permissions to the signed manifest. */
+const BUILTIN_SERVER_TOOLS = new Set([
+  "project_knowledge_search",
+  "web_search",
+]);
+
+/** Validate consumer-owned Skills and bind their tool permissions to registered browser and server tools. */
 export function prepareRunSkills(
   skills: SpotlightSkill[] | undefined,
   clientTools: FrontendToolDescriptorV1[],
+  serverToolNames: readonly string[] = [],
 ): SpotlightSkill[] {
-  const registeredTools = new Set(clientTools.map((tool) => tool.name));
+  const registeredTools = new Set([
+    ...clientTools.map((tool) => tool.name),
+    ...BUILTIN_SERVER_TOOLS,
+    ...serverToolNames,
+  ]);
   const result: SpotlightSkill[] = [];
   const seen = new Set<string>();
   let remainingChars = MAX_SKILL_TOTAL_CHARS;
@@ -72,6 +82,7 @@ export function prepareRunSkills(
         )
         .slice(0, 32),
       responseStrategy: raw.responseStrategy,
+      workflow: raw.workflow,
       skillInstructionBody: instruction,
       skillPackAppendix: appendix,
     });

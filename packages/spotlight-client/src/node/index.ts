@@ -26,3 +26,9 @@ export {
   validateScannedSkill,
   type ValidateScannedSkillInput,
 } from "./capabilities/skillFileValidator.js";
+export {
+  validateSpotlightCapabilities,
+  type CapabilityDiagnostic,
+  type ValidateSpotlightCapabilitiesInput,
+  type ValidateSpotlightCapabilitiesResult,
+} from "./capabilities/validateCapabilities.js";

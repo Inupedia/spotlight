@@ -7,6 +7,7 @@ export {
   defineTool,
   getClientToolDescriptor,
   type ClientTool,
+  type ClientToolExecutionContext,
   type ClientToolHandler,
   type ClientToolOptions,
   type ClientToolSchemaOverride,
@@ -25,10 +26,18 @@ export {
   buildJsonHeaders,
   createSpotlightHttp,
   normalizeServerUrl,
+  resolveJsonHeaders,
   resolveSpotlightClientConfig,
   SpotlightHttpError,
   type SpotlightHttp,
 } from "./http.js";
+export {
+  inferSkillRootFromSourcePath,
+  loadBundledSkillsFromGlob,
+  parseSpotlightSkillMarkdown,
+  parseSpotlightSkillMarkdownFields,
+  resolveSkillRoot,
+} from "./skills.js";
 export {
   fetchDefaultCommandCatalog,
   mergeCommandCatalogs,

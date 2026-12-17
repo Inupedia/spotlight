@@ -3,18 +3,19 @@ import {
   defaultSpotlightClientCapabilities,
   spotlightSkillToolNames,
   type FrontendToolManifestV1,
+  type HostToolProgressRequest,
   type HostToolResultRequest,
   type SpotlightInitializeResponse,
   type SpotlightItem,
   type SpotlightSkill,
   type SpotlightSkillRegistration,
   type SpotlightThread,
+  type SpotlightToolApprovalRequest,
   type SpotlightTurn,
   type SpotlightTurnEvent,
   type SpotlightTurnStartRequest,
 } from "@inupedia/spotlight-protocol";
 import {
-  buildJsonHeaders,
   createSpotlightHttp,
   type SpotlightClientConfig,
   SpotlightHttpError,
@@ -43,6 +44,8 @@ export interface SpotlightAppClientOptions extends SpotlightClientConfig {
   executeTool?: (request: {
     turnId: string;
     item: Extract<SpotlightItem, { type: "tool_call" }>;
+    reportProgress?: (summary: string) => void;
+    signal?: AbortSignal;
   }) => Promise<{
     success: boolean;
     output?: unknown;
@@ -112,6 +115,10 @@ export interface SpotlightRunOptions extends Omit<
 > {
   signal?: AbortSignal;
   threadId?: string;
+  /** Optional observer invoked for every canonical Turn event in order. */
+  onEvent?: (event: SpotlightTurnEvent) => void;
+  /** Optional streaming token callback invoked on `item.delta` events. */
+  onDelta?: (delta: string, itemId: string) => void;
 }
 
 export interface SpotlightThreadHandle {
@@ -333,7 +340,7 @@ export class SpotlightAppClient {
     input: string,
     options: SpotlightRunOptions = {},
   ): Promise<SpotlightRunResult> {
-    const { signal, threadId, ...request } = options;
+    const { signal, threadId, onEvent, onDelta, ...request } = options;
     const thread = await this.startThread(threadId, signal);
     const turn = await this.startTurn(thread.id, { ...request, input }, signal);
     const events: SpotlightTurnEvent[] = [];
@@ -343,6 +350,26 @@ export class SpotlightAppClient {
     let summary: SpotlightRunResult["summary"];
     for await (const event of this.streamTurn(turn.id, signal)) {
       events.push(event);
+      onEvent?.(event);
+      if (event.type === "item.delta") {
+        const existing = items.get(event.itemId);
+        if (existing && existing.type === "agent_message") {
+          items.set(event.itemId, {
+            ...existing,
+            text: `${existing.text}${event.delta}`,
+          });
+        } else {
+          items.set(event.itemId, {
+            id: event.itemId,
+            type: "agent_message",
+            text: event.delta,
+            status: "in_progress",
+            startedAt: event.at,
+          });
+        }
+        onDelta?.(event.delta, event.itemId);
+        continue;
+      }
       if (
         event.type === "item.started" ||
         event.type === "item.updated" ||
@@ -368,16 +395,44 @@ export class SpotlightAppClient {
               reason: clientRequest.approvalReason,
             });
           }
+          if (clientRequest.approvalRequired) {
+            await this.submitToolApproval(
+              turn.id,
+              {
+                correlationId: clientRequest.correlationId,
+                approved,
+                inputDigest: clientRequest.inputDigest,
+              },
+              signal,
+            ).catch(() => undefined);
+          }
+          const reportProgress = (summaryText: string) => {
+            const clean = summaryText.trim();
+            if (!clean) return;
+            void this.submitToolProgress(
+              turn.id,
+              {
+                correlationId: clientRequest.correlationId,
+                summary: clean,
+              },
+              signal,
+            ).catch(() => undefined);
+          };
           const result = !approved
             ? { success: false, error: "Tool execution was not approved" }
             : this.options.executeTool
               ? await this.options.executeTool({
                   turnId: turn.id,
                   item: event.item,
+                  reportProgress,
+                  signal,
                 })
               : this.toolRegistry?.has(event.item.tool)
                 ? await this.toolRegistry
-                    .executeResult(event.item.tool, event.item.arguments)
+                    .executeResult(event.item.tool, event.item.arguments, {
+                      reportProgress,
+                      signal,
+                    })
                     .then((result) =>
                       result.success
                         ? { success: true, output: result }
@@ -429,7 +484,7 @@ export class SpotlightAppClient {
       try {
         response = await fetch(
           `${this.http.getBase()}/v1/turns/${encodeURIComponent(turnId)}/events${query}`,
-          { headers: buildJsonHeaders(this.http.config), signal },
+          { headers: await this.http.resolveHeaders(), signal },
         );
       } catch (error) {
         if (signal?.aborted) throw error;
@@ -492,11 +547,35 @@ export class SpotlightAppClient {
     );
   }
 
-  cancelTurn(turnId: string): Promise<void> {
-    return fetch(
+  submitToolProgress(
+    turnId: string,
+    progress: HostToolProgressRequest,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true }> {
+    return this.http.postJson(
+      `/v1/turns/${encodeURIComponent(turnId)}/tool-progress`,
+      progress,
+      signal,
+    );
+  }
+
+  submitToolApproval(
+    turnId: string,
+    approval: SpotlightToolApprovalRequest,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true }> {
+    return this.http.postJson(
+      `/v1/turns/${encodeURIComponent(turnId)}/approvals`,
+      approval,
+      signal,
+    );
+  }
+
+  async cancelTurn(turnId: string): Promise<void> {
+    await fetch(
       `${this.http.getBase()}/v1/turns/${encodeURIComponent(turnId)}`,
-      { method: "DELETE", headers: buildJsonHeaders(this.http.config) },
-    ).then(() => undefined);
+      { method: "DELETE", headers: await this.http.resolveHeaders() },
+    );
   }
 }
 

@@ -52,6 +52,8 @@ export class SpotlightLifecycleProjector {
   private sequence = 0;
   private readonly items = new Map<string, SpotlightItem>();
   private readonly skillNames: Map<string, string>;
+  private streamedMessageStarted = false;
+  private streamedMessageText = "";
 
   constructor(
     private readonly threadId: string,
@@ -106,9 +108,11 @@ export class SpotlightLifecycleProjector {
 
   private toolItem(event: Extract<SpotlightServerRunEvent, { type: "tool_start" }>) {
     const call = event.call;
-    const target = call.name === "web_search" || call.name === "project_knowledge_search"
-      ? "server" as const
-      : "browser" as const;
+    const target = call.target ?? (
+      call.name === "web_search" || call.name === "project_knowledge_search"
+        ? "server" as const
+        : "browser" as const
+    );
     return {
       id: call.id,
       type: "tool_call" as const,
@@ -227,8 +231,10 @@ export class SpotlightLifecycleProjector {
         clientRequest: {
           correlationId: event.request.correlationId,
           dispatch: event.request.dispatch,
+          inputDigest: event.request.inputDigest,
           approvalRequired: event.request.approvalRequired,
           approvalReason: event.request.approvalReason,
+          approvalPending: event.request.approvalPending,
         },
       };
       return [this.emitItem(at, previous ? "item.updated" : "item.started", item)];
@@ -272,14 +278,47 @@ export class SpotlightLifecycleProjector {
       };
       return [this.emitItem(at, "item.completed", item)];
     }
+    if (event.type === "assistant_delta") {
+      const itemId = `message:${this.turnId}`;
+      const output: SpotlightTurnEvent[] = [];
+      if (!this.streamedMessageStarted) {
+        this.streamedMessageStarted = true;
+        const startedItem: SpotlightAgentMessageItem = {
+          id: itemId,
+          type: "agent_message",
+          text: "",
+          status: "in_progress",
+          startedAt: at,
+        };
+        output.push(this.emitItem(at, "item.started", startedItem));
+      }
+      this.streamedMessageText += event.delta;
+      const existing = this.items.get(itemId);
+      if (existing?.type === "agent_message") {
+        this.items.set(itemId, { ...existing, text: this.streamedMessageText });
+      }
+      output.push(
+        this.envelope(at, {
+          type: "item.delta",
+          itemId,
+          itemType: "agent_message",
+          delta: event.delta,
+        }),
+      );
+      return output;
+    }
     if (event.type === "assistant_response") {
+      const itemId = `message:${this.turnId}`;
+      const existing = this.items.get(itemId);
       const item = completedAt({
-        id: `message:${this.turnId}`,
+        id: itemId,
         type: "agent_message",
         text: event.content,
         status: "in_progress",
-        startedAt: at,
+        startedAt: existing?.startedAt ?? at,
       } satisfies SpotlightAgentMessageItem, at);
+      this.streamedMessageStarted = true;
+      this.streamedMessageText = event.content;
       return [this.emitItem(at, "item.completed", item)];
     }
     if (event.type === "voice_sentence") {

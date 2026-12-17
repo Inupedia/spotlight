@@ -288,10 +288,39 @@ export function actionToolAllowlist(
   const hasActionEvidence = decision.explicitActionEvidence != null;
   if (!hasSkillMatch && !hasActionEvidence) return [];
   const requested = new Set(decision.requestedToolNames);
+  const requestedResourceNamespaces = new Set(
+    tools
+      .filter((tool) => requested.has(tool.name) && tool.resource?.namespace)
+      .map((tool) => tool.resource!.namespace),
+  );
   const filterTool = (tool: FrontendToolDescriptorV1) => {
     if (!isDispatchableClientTool(tool)) return false;
-    if (requested.size > 0) return requested.has(tool.name);
-    if (hasSkillMatch) return false;
+    if (requested.size > 0) {
+      if (requested.has(tool.name)) return true;
+      // Allow same-namespace resource discovery tools (search/get) alongside a
+      // requested resource action so multi-step fallback/disambiguation works.
+      if (
+        tool.resource &&
+        (tool.resource.operation === "search" ||
+          tool.resource.operation === "get") &&
+        requestedResourceNamespaces.has(tool.resource.namespace)
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (hasSkillMatch) {
+      // Multi-step Skill match without a single pre-selected tool: expose the
+      // Skill-scoped non-deferred tools plus its resource discovery tools.
+      if (
+        tool.resource &&
+        (tool.resource.operation === "search" ||
+          tool.resource.operation === "get")
+      ) {
+        return true;
+      }
+      return !tool.deferLoading;
+    }
     if (tool.deferLoading) return false;
     return true;
   };

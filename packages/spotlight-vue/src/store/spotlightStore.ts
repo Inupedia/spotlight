@@ -454,6 +454,7 @@ export const useSpotlightStore = defineStore("spotlight", {
       const uiContext = config.getUiContext?.() ?? {};
       const runtime = useSpotlightRuntimeStore();
       const params = {
+        ...(uiContext as Record<string, unknown>),
         sceneLevel:
           (uiContext as { sceneLevel?: number | null }).sceneLevel ?? null,
         smallTab: (uiContext as { smallTab?: string | null }).smallTab ?? null,

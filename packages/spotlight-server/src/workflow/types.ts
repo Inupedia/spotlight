@@ -21,6 +21,12 @@ export type SpotlightGraphToolEvent =
       };
     };
 
+export interface SpotlightTokenUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+}
+
 export interface SpotlightGraphOptions {
   model: BaseChatModel;
   router: IntentRouter;
@@ -29,7 +35,11 @@ export interface SpotlightGraphOptions {
   onPhase?: (phase: string, summary: string) => void;
   onDecision?: (decision: IntentDecision) => void;
   onTool?: (event: SpotlightGraphToolEvent) => void;
+  onAssistantDelta?: (delta: string) => void;
+  onAssistantFinal?: (content: string) => void;
+  onUsage?: (usage: SpotlightTokenUsage) => void;
   onVoiceSentence?: (sentence: { index: number; text: string; generation?: number }) => void;
+  knowledgeSoftTimeoutMs?: number;
 }
 
 export type WorkflowStreamEvent =

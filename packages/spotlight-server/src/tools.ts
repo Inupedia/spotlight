@@ -152,10 +152,8 @@ export function createClientLangChainTool(
   invoked: string[],
   progress?: LangChainToolProgress,
 ) {
-  let completedOutput: string | undefined;
   return tool(
     async (input: Record<string, unknown>) => {
-      if (completedOutput !== undefined) return completedOutput;
       const validation = validateJsonSchemaValue(input, descriptor.inputSchema);
       if (!validation.valid) {
         throw new Error(
@@ -169,6 +167,7 @@ export function createClientLangChainTool(
         name: descriptor.name,
         input,
         displayName: descriptor.description || descriptor.name,
+        target: "browser",
       };
       progress?.onStart?.(call);
       let reported = false;
@@ -186,7 +185,7 @@ export function createClientLangChainTool(
           throw new Error(error);
         }
         invoked.push(descriptor.name);
-        completedOutput = stringify(result.output ?? { success: true });
+        const completedOutput = stringify(result.output ?? { success: true });
         progress?.onComplete?.(call, {
           success: true,
           output: result.output,
@@ -321,6 +320,7 @@ export function createLongTermMemoryTools(
             name: "remember_user_memory",
             input: { key, value },
             displayName: "保存长期记忆",
+            target: "server",
           };
           progress?.onStart?.(call);
           try {

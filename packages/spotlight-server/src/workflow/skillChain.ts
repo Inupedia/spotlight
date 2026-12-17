@@ -44,6 +44,12 @@ export function skillDeclaresKnowledgeThenAction(
   skill: SpotlightSkill,
   clientTools: FrontendToolDescriptorV1[],
 ): boolean {
+  if (skill.workflow === "knowledge_then_action") {
+    return (
+      skillAllowsKnowledgeSource(skill) &&
+      skillAllowsClientTool(skill, clientTools)
+    );
+  }
   return (
     skillAllowsKnowledgeSource(skill) &&
     skillAllowsClientTool(skill, clientTools) &&

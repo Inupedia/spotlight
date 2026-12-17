@@ -9,7 +9,15 @@ export type SpotlightPolicyDecision =
   | { action: "require_approval"; reason: string }
   | { action: "deny"; reason: string };
 
-/** Server-authoritative Tool policy. The browser may approve, but cannot downgrade risk. */
+/**
+ * Server-authoritative Tool policy.
+ *
+ * The browser may tighten policy (`deniedToolNames`, `approvalMode: "always"`),
+ * or pre-approve non-risky tools when `approvalMode === "always"`, but it can
+ * NEVER downgrade risk or pre-approve risky (`mutate` / `external` / `high` /
+ * `requiresConfirmation`) tools via the turn request payload. Risky tools must
+ * go through call-bound approval.
+ */
 export class SpotlightPolicyEngine {
   evaluate(
     tool: FrontendToolDescriptorV1,
@@ -20,7 +28,6 @@ export class SpotlightPolicyEngine {
     if (denied.has(tool.name)) {
       return { action: "deny", reason: "Tool is denied by the Turn policy" };
     }
-    if (approved.has(tool.name)) return { action: "allow" };
 
     const risky =
       deriveToolTier(tool) === "mutate" ||
@@ -28,9 +35,7 @@ export class SpotlightPolicyEngine {
       tool.riskLevel === "high" ||
       tool.requiresConfirmation === true;
     const mode = policy?.approvalMode ?? "on_risk";
-    if (mode === "always") {
-      return { action: "require_approval", reason: "Turn policy requires approval for every Tool" };
-    }
+
     if (risky && mode === "never") {
       return {
         action: "deny",
@@ -41,6 +46,15 @@ export class SpotlightPolicyEngine {
       return {
         action: "require_approval",
         reason: "Tool can change external state or declares high risk",
+      };
+    }
+
+    if (approved.has(tool.name)) return { action: "allow" };
+
+    if (mode === "always") {
+      return {
+        action: "require_approval",
+        reason: "Turn policy requires approval for every Tool",
       };
     }
     return { action: "allow" };

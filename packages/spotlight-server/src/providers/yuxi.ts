@@ -571,6 +571,54 @@ export class YuxiKnowledgeProvider implements KnowledgeProvider {
     throw new Error("Yuxi Agent turn remained interrupted");
   }
 
+  async checkReady(
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; detail?: string }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    timer.unref();
+    const onAbort = () => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const readyRes = await fetch(this.base("/api/system/ready"), {
+        signal: controller.signal,
+      });
+      if (!readyRes.ok) {
+        return { ok: false, detail: `Yuxi /api/system/ready returned ${readyRes.status}` };
+      }
+      const readyBody = (await readyRes.json().catch(() => ({}))) as {
+        status?: string;
+      };
+      if (readyBody.status && readyBody.status !== "ready") {
+        return { ok: false, detail: `Yuxi status: ${readyBody.status}` };
+      }
+      const authHeader = await this.auth(controller.signal);
+      const agentSlug = this.options.agentSlug?.trim() || "default-chatbot";
+      const agentRes = await fetch(
+        this.base(`/api/v1/agents/${encodeURIComponent(agentSlug)}`),
+        {
+          headers: { Authorization: authHeader },
+          signal: controller.signal,
+        },
+      );
+      if (!agentRes.ok) {
+        return {
+          ok: false,
+          detail: `Yuxi agent ${agentSlug} unavailable (${agentRes.status})`,
+        };
+      }
+      return { ok: true, detail: `agent:${agentSlug}` };
+    } catch (error) {
+      return {
+        ok: false,
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
   async search(input: KnowledgeQuery): Promise<KnowledgeEvidence[]> {
     const scoped = this.searchSignal(input.signal);
     const scopedInput = { ...input, signal: scoped.signal };

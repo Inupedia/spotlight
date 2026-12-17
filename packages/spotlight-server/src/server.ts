@@ -1,16 +1,18 @@
 import cors from "@fastify/cors";
 import Fastify from "fastify";
-import type { FastifyReply } from "fastify";
+import type { FastifyReply, FastifyRequest } from "fastify";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type {
   FrontendToolDescriptorV1,
+  HostToolProgressRequest,
   HostToolResultRequest,
   SpotlightInitializeRequest,
   SpotlightInitializeResponse,
   SpotlightCapabilitySession,
   SpotlightSkillRegistration,
   SpotlightThreadStartRequest,
+  SpotlightToolApprovalRequest,
   SpotlightTurn,
   SpotlightTurnEvent,
   SpotlightTurnStartRequest,
@@ -19,11 +21,17 @@ import {
   SPOTLIGHT_APP_PROTOCOL_V1,
   deriveToolTier,
 } from "@inupedia/spotlight-protocol";
+import type { ProjectPack, RunAuthContext } from "./contracts.js";
 import type { RunManager } from "./runManager.js";
 import type { SpotlightModelCatalogEntry } from "./model.js";
 import { SpotlightLifecycleProjector } from "./lifecycleAdapter.js";
 import { SpotlightDurableState } from "./durableState.js";
 import type { SpotlightServerRunEvent } from "./runManager.js";
+import {
+  authenticateRequest,
+  SlidingWindowRateLimiter,
+  type SpotlightAuthOptions,
+} from "./auth.js";
 import {
   assertRegisterableClientTools,
   UnsupportedToolTierError,
@@ -38,6 +46,7 @@ import {
 } from "./audio.js";
 import { resolveSpeechAudioConfig } from "./voice/config.js";
 import { VoiceRemoteRegistry, isVoiceRemotePublicPath } from "./voiceRemote.js";
+import { renderVoiceRemoteHtml } from "./voiceRemotePage.js";
 
 export const SPOTLIGHT_SERVER_VERSION = (
   JSON.parse(
@@ -49,6 +58,12 @@ export interface BuildServerOptions {
   runManager: RunManager;
   projectId: string;
   apiKeys?: string[];
+  /** Shared HS256 secret for verifying short-lived BFF-minted scoped session JWTs. */
+  jwtSecret?: string;
+  /** Optional custom JWT / OIDC verifier returning scoped claims. */
+  verifyToken?: SpotlightAuthOptions["verifyToken"];
+  /** Fail closed at startup if neither apiKeys nor JWT auth is configured. */
+  requireAuth?: boolean;
   corsOrigin?: string | string[];
   uiPrompts?: Record<string, unknown>;
   videoChannels?: Array<{ id: string; name: string; aliases: string[] }>;
@@ -58,6 +73,10 @@ export interface BuildServerOptions {
   capabilitySessionTtlMs?: number;
   modelCatalog?: () => Promise<SpotlightModelCatalogEntry[]>;
   defaultModel?: string;
+  /** Max requests per 60s window for expensive LLM/audio/utterance routes (0 disables). */
+  rateLimitMaxRequests?: number;
+  /** Optional project-specific Fastify route extension hook. */
+  projectRoutes?: ProjectPack["registerRoutes"];
 }
 
 function startSse(reply: FastifyReply): void {
@@ -141,6 +160,9 @@ function initializeResponse(
       cancellation: true,
       threadResume: true,
       eventReplay: true,
+      streamingDeltas: true,
+      toolProgress: true,
+      serverApprovals: true,
     },
     tools,
     skills,
@@ -163,8 +185,25 @@ function resumeCursor(
 }
 
 export async function buildServer(options: BuildServerOptions) {
+  const hasAnyAuth = Boolean(
+    options.apiKeys?.some((key) => key.trim()) ||
+      options.jwtSecret?.trim() ||
+      options.verifyToken,
+  );
+  if (options.requireAuth && !hasAnyAuth) {
+    throw new Error(
+      "Spotlight Server requires authentication in production: configure SPOTLIGHT_API_KEYS or SPOTLIGHT_JWT_SECRET (or set SPOTLIGHT_ALLOW_UNAUTHENTICATED=true for local development).",
+    );
+  }
   const app = Fastify({ logger: true, bodyLimit: 12 * 1024 * 1024 });
   const durableState = options.durableState ?? new SpotlightDurableState();
+  const requestAuth = new WeakMap<FastifyRequest, RunAuthContext>();
+  const getAuth = (request: FastifyRequest): RunAuthContext =>
+    requestAuth.get(request) ?? { mode: "unauthenticated" };
+  const turnRateLimiter = new SlidingWindowRateLimiter(
+    options.rateLimitMaxRequests ?? 120,
+    60_000,
+  );
   const mediaTokenSecret =
     options.mediaTokenSecret?.trim() ||
     options.apiKeys?.[0] ||
@@ -184,24 +223,45 @@ export async function buildServer(options: BuildServerOptions) {
   });
   const voiceRemote = new VoiceRemoteRegistry();
 
+  const enforceRateLimit = (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    bucket: string,
+  ): boolean => {
+    const auth = getAuth(request);
+    const key = `${bucket}:${auth.subjectId ?? request.ip ?? "anon"}`;
+    const result = turnRateLimiter.allow(key);
+    if (!result.allowed) {
+      reply.header("Retry-After", String(Math.ceil(result.retryAfterMs / 1000)));
+      reply.status(429).send({
+        error: {
+          code: "RATE_LIMITED",
+          message: "Too many requests; please retry shortly",
+          retryable: true,
+        },
+      });
+      return false;
+    }
+    return true;
+  };
+
   app.addHook("preHandler", async (request, reply) => {
     const path = request.url.split("?")[0] ?? request.url;
-    if (path === "/health" || !options.apiKeys?.length) return;
+    if (path === "/health" || path === "/ready") return;
     if (request.method === "GET" && /^\/v1\/media\/[^/]+$/u.test(path)) return;
     if (isVoiceRemotePublicPath(path)) return;
-    const direct = request.headers["x-spotlight-api-key"];
-    const authorization = request.headers.authorization;
-    const supplied =
-      typeof direct === "string"
-        ? direct
-        : authorization?.startsWith("Bearer ")
-          ? authorization.slice(7)
-          : undefined;
-    if (!supplied || !options.apiKeys.includes(supplied)) {
+    const result = await authenticateRequest(request.headers, {
+      apiKeys: options.apiKeys,
+      jwtSecret: options.jwtSecret,
+      verifyToken: options.verifyToken,
+      projectId: options.projectId,
+    });
+    if (!result.ok) {
       return reply
-        .status(401)
-        .send({ error: { code: "UNAUTHORIZED", message: "Invalid API key" } });
+        .status(result.status)
+        .send({ error: { code: result.code, message: result.message } });
     }
+    requestAuth.set(request, result.auth);
   });
 
   app.get("/health", async () => ({
@@ -211,6 +271,26 @@ export async function buildServer(options: BuildServerOptions) {
     runtime: "langchain-langgraph",
     projectId: options.projectId,
   }));
+
+  app.get("/ready", async (request, reply) => {
+    const readiness =
+      typeof options.runManager.checkReadiness === "function"
+        ? await options.runManager.checkReadiness(request.signal)
+        : {
+            ok: durableState.isHealthy(),
+            checks: {
+              durableState: { ok: durableState.isHealthy() },
+              knowledge: { ok: true, provider: null },
+              webSearch: { ok: true, provider: null },
+            },
+          };
+    return reply.status(readiness.ok ? 200 : 503).send({
+      ...readiness,
+      service: "@inupedia/spotlight-server",
+      version: SPOTLIGHT_SERVER_VERSION,
+      projectId: options.projectId,
+    });
+  });
   app.get("/v1/meta/host-tools", async () => ({
     version: SPOTLIGHT_SERVER_VERSION,
     tools: [],
@@ -457,6 +537,7 @@ export async function buildServer(options: BuildServerOptions) {
   app.post<{ Body: SpotlightTranscriptionInput }>(
     "/v1/audio/transcriptions",
     async (request, reply) => {
+      if (!enforceRateLimit(request, reply, "audio")) return;
       try {
         return await transcribeSpotlightAudio(
           request.body,
@@ -474,12 +555,22 @@ export async function buildServer(options: BuildServerOptions) {
     },
   );
 
+  const serveVoiceRemotePage = async (_request: FastifyRequest, reply: FastifyReply) => {
+    return reply
+      .header("Content-Type", "text/html; charset=utf-8")
+      .header("Cache-Control", "no-store")
+      .send(renderVoiceRemoteHtml(options.projectId));
+  };
+  app.get("/voice-remote", serveVoiceRemotePage);
+  app.get("/v1/voice-remote/page", serveVoiceRemotePage);
+
   app.post("/v1/voice-remote/sessions", async () => {
     const created = voiceRemote.create(options.projectId);
     return {
       token: created.token,
       expiresAt: created.expiresAt,
       projectId: options.projectId,
+      remotePagePath: "/voice-remote",
     };
   });
 
@@ -532,10 +623,43 @@ export async function buildServer(options: BuildServerOptions) {
     },
   );
 
+  app.get<{ Params: { token: string } }>(
+    "/v1/voice-remote/sessions/:token/events",
+    async (request, reply) => {
+      if (!voiceRemote.get(request.params.token)) {
+        return reply.status(404).send({
+          error: {
+            code: "VOICE_REMOTE_EXPIRED",
+            message: "配对已失效，请重新扫码。",
+          },
+        });
+      }
+      startSse(reply);
+      const unsubscribe = voiceRemote.subscribe(request.params.token, (event) => {
+        if (!reply.raw.writableEnded) {
+          reply.raw.write(
+            `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+          );
+        }
+      });
+      const heartbeat = setInterval(() => {
+        if (!reply.raw.writableEnded) {
+          writeSse(reply, { type: "ping", at: Date.now() });
+        }
+      }, 15_000);
+      heartbeat.unref();
+      request.raw.on("close", () => {
+        clearInterval(heartbeat);
+        unsubscribe?.();
+      });
+    },
+  );
+
   app.post<{
     Params: { token: string };
     Body: SpotlightTranscriptionInput & { text?: string };
   }>("/v1/voice-remote/sessions/:token/utterance", async (request, reply) => {
+    if (!enforceRateLimit(request, reply, "voice-remote")) return;
     if (!voiceRemote.get(request.params.token)) {
       return reply.status(404).send({
         error: {
@@ -578,6 +702,7 @@ export async function buildServer(options: BuildServerOptions) {
   app.post<{ Body: SpotlightSpeechInput }>(
     "/v1/audio/speech",
     async (request, reply) => {
+      if (!enforceRateLimit(request, reply, "audio")) return;
       try {
         const audio = await synthesizeSpotlightSpeech(
           request.body,
@@ -643,9 +768,16 @@ export async function buildServer(options: BuildServerOptions) {
     },
   );
 
-  app.get("/v1/threads", async () => ({
-    threads: durableState.listThreads(options.projectId),
-  }));
+  app.get("/v1/threads", async (request) => {
+    const auth = getAuth(request);
+    return {
+      threads: durableState.listThreads(
+        options.projectId,
+        false,
+        auth.mode === "jwt" ? auth.subjectId : undefined,
+      ),
+    };
+  });
 
   app.post<{ Body: SpotlightThreadStartRequest }>(
     "/v1/threads",
@@ -658,19 +790,37 @@ export async function buildServer(options: BuildServerOptions) {
           },
         });
       }
-      return {
-        thread: durableState.createThread(
-          options.projectId,
-          request.body.threadId,
-        ),
-      };
+      const auth = getAuth(request);
+      try {
+        return {
+          thread: durableState.createThread(
+            options.projectId,
+            request.body.threadId,
+            auth.mode === "jwt" ? auth.subjectId : undefined,
+          ),
+        };
+      } catch (error) {
+        if (error instanceof Error && error.message === "THREAD_FORBIDDEN") {
+          return reply.status(403).send({
+            error: {
+              code: "THREAD_FORBIDDEN",
+              message: "Thread belongs to a different user",
+            },
+          });
+        }
+        throw error;
+      }
     },
   );
 
   app.get<{ Params: { threadId: string } }>(
     "/v1/threads/:threadId",
     async (request, reply) => {
-      const thread = durableState.getThread(request.params.threadId);
+      const auth = getAuth(request);
+      const thread = durableState.getThread(
+        request.params.threadId,
+        auth.mode === "jwt" ? auth.subjectId : undefined,
+      );
       return thread
         ? { thread, turns: durableState.threadTurns(thread.id) }
         : reply.status(404).send({ error: { code: "THREAD_NOT_FOUND" } });
@@ -680,17 +830,32 @@ export async function buildServer(options: BuildServerOptions) {
   app.post<{ Params: { threadId: string } }>(
     "/v1/threads/:threadId/fork",
     async (request, reply) => {
-      const thread = durableState.forkThread(request.params.threadId);
-      return thread
-        ? { thread }
-        : reply.status(404).send({ error: { code: "THREAD_NOT_FOUND" } });
+      const auth = getAuth(request);
+      const thread = durableState.forkThread(
+        request.params.threadId,
+        auth.mode === "jwt" ? auth.subjectId : undefined,
+      );
+      if (!thread) {
+        return reply.status(404).send({ error: { code: "THREAD_NOT_FOUND" } });
+      }
+      if (typeof options.runManager.forkThreadCheckpoint === "function") {
+        await options.runManager.forkThreadCheckpoint(
+          request.params.threadId,
+          thread.id,
+        );
+      }
+      return { thread };
     },
   );
 
   app.delete<{ Params: { threadId: string } }>(
     "/v1/threads/:threadId",
     async (request, reply) => {
-      const thread = durableState.archiveThread(request.params.threadId);
+      const auth = getAuth(request);
+      const thread = durableState.archiveThread(
+        request.params.threadId,
+        auth.mode === "jwt" ? auth.subjectId : undefined,
+      );
       return thread
         ? { thread }
         : reply.status(404).send({ error: { code: "THREAD_NOT_FOUND" } });
@@ -700,6 +865,8 @@ export async function buildServer(options: BuildServerOptions) {
   app.post<{ Params: { threadId: string }; Body: SpotlightTurnStartRequest }>(
     "/v1/threads/:threadId/turns",
     async (request, reply) => {
+      if (!enforceRateLimit(request, reply, "turns")) return;
+      const auth = getAuth(request);
       const body = request.body;
       if (typeof body?.input !== "string" || !body.input.trim()) {
         return reply.status(400).send({
@@ -745,6 +912,11 @@ export async function buildServer(options: BuildServerOptions) {
       }
       const resolvedBody: SpotlightTurnStartRequest = {
         ...body,
+        // Verified JWT subject overrides any untrusted body-supplied memorySubjectId.
+        memorySubjectId:
+          auth.mode === "jwt" && auth.subjectId
+            ? auth.subjectId
+            : body.memorySubjectId,
         clientToolManifest: body.clientToolManifest ?? capability?.toolManifest,
         skills: body.skills ?? capability?.skills,
         frontendBuildId:
@@ -766,13 +938,30 @@ export async function buildServer(options: BuildServerOptions) {
           },
         });
       }
-      durableState.createThread(options.projectId, request.params.threadId);
+      try {
+        durableState.createThread(
+          options.projectId,
+          request.params.threadId,
+          auth.mode === "jwt" ? auth.subjectId : undefined,
+        );
+      } catch (error) {
+        if (error instanceof Error && error.message === "THREAD_FORBIDDEN") {
+          return reply.status(403).send({
+            error: {
+              code: "THREAD_FORBIDDEN",
+              message: "Thread belongs to a different user",
+            },
+          });
+        }
+        throw error;
+      }
       const { input, ...rest } = resolvedBody;
       const run = options.runManager.createRun({
         ...rest,
         projectId: options.projectId,
         sessionId: request.params.threadId,
         userQuestion: input,
+        auth,
       });
       const state = options.runManager.getRun(run.id)!;
       const turn: SpotlightTurn = {
@@ -790,28 +979,39 @@ export async function buildServer(options: BuildServerOptions) {
     Querystring: { lastEventId?: string };
   }>("/v1/turns/:turnId/events", async (request, reply) => {
     const state = options.runManager.getRun(request.params.turnId);
+    const afterSeq = resumeCursor(
+      request.headers["last-event-id"],
+      request.query?.lastEventId,
+    );
     if (!state) {
       const stored = durableState.getTurn(request.params.turnId);
       if (stored) {
-        const afterSeq = resumeCursor(
-          request.headers["last-event-id"],
-          request.query?.lastEventId,
-        );
         startSse(reply);
-        const projector = new SpotlightLifecycleProjector(
-          stored.threadId,
+        const canonical = durableState.getCanonicalTurnEvents(
           stored.id,
-          stored.startedAt,
-          stored.request.skills,
+          afterSeq,
         );
-        const projected = [
-          projector.startEvent(),
-          ...stored.events.flatMap((event) =>
-            projector.project(event as SpotlightServerRunEvent),
-          ),
-        ];
-        for (const event of projected) {
-          if (event.seq > afterSeq) writeSse(reply, event, event.seq);
+        if (canonical.length > 0) {
+          for (const event of canonical) {
+            writeSse(reply, event, event.seq);
+          }
+        } else if (!stored.canonicalEvents?.length) {
+          // Legacy migrated turn without canonical event log.
+          const projector = new SpotlightLifecycleProjector(
+            stored.threadId,
+            stored.id,
+            stored.startedAt,
+            stored.request.skills,
+          );
+          const projected = [
+            projector.startEvent(),
+            ...stored.events.flatMap((event) =>
+              projector.project(event as SpotlightServerRunEvent),
+            ),
+          ];
+          for (const event of projected) {
+            if (event.seq > afterSeq) writeSse(reply, event, event.seq);
+          }
         }
         reply.raw.end();
         return;
@@ -823,34 +1023,18 @@ export async function buildServer(options: BuildServerOptions) {
           : { code: "TURN_NOT_FOUND", message: "Turn not found" },
       });
     }
-    const afterSeq = resumeCursor(
-      request.headers["last-event-id"],
-      request.query?.lastEventId,
-    );
     startSse(reply);
-    const projector = new SpotlightLifecycleProjector(
-      state.sessionId ?? state.id,
-      state.id,
-      state.startedAt,
-      state.request.skills,
-    );
-    const send = (event: SpotlightTurnEvent) => {
-      if (event.seq <= afterSeq) return;
-      writeSse(reply, event, event.seq);
-    };
-    send(projector.startEvent());
     let unsubscribe: (() => void) | null = null;
     let heartbeat: NodeJS.Timeout | null = null;
-    unsubscribe = options.runManager.subscribe(state.id, (legacyEvent) => {
-      for (const event of projector.project(legacyEvent)) {
-        send(event);
-        if (event.type === "turn.completed" || event.type === "turn.failed") {
-          if (heartbeat) clearInterval(heartbeat);
-          unsubscribe?.();
-          reply.raw.end();
-        }
+    const send = (event: SpotlightTurnEvent) => {
+      writeSse(reply, event, event.seq);
+      if (event.type === "turn.completed" || event.type === "turn.failed") {
+        if (heartbeat) clearInterval(heartbeat);
+        unsubscribe?.();
+        reply.raw.end();
       }
-    });
+    };
+    unsubscribe = options.runManager.subscribeTurn(state.id, send, afterSeq);
     if (!reply.raw.writableEnded) {
       heartbeat = setInterval(
         () =>
@@ -878,6 +1062,38 @@ export async function buildServer(options: BuildServerOptions) {
         : reply
             .status(404)
             .send({ error: { code: "CLIENT_TOOL_CALL_NOT_FOUND" } }),
+  );
+
+  app.post<{ Params: { turnId: string }; Body: HostToolProgressRequest }>(
+    "/v1/turns/:turnId/tool-progress",
+    async (request, reply) =>
+      options.runManager.reportHostProgress(
+        request.params.turnId,
+        request.body?.correlationId ?? "",
+        request.body?.summary ?? "",
+      )
+        ? { ok: true }
+        : reply
+            .status(404)
+            .send({ error: { code: "CLIENT_TOOL_CALL_NOT_FOUND" } }),
+  );
+
+  app.post<{ Params: { turnId: string }; Body: SpotlightToolApprovalRequest }>(
+    "/v1/turns/:turnId/approvals",
+    async (request, reply) => {
+      const auth = getAuth(request);
+      const outcome = options.runManager.decideHostApproval(
+        request.params.turnId,
+        request.body,
+        auth.subjectId,
+      );
+      if (!outcome.ok) {
+        return reply
+          .status(outcome.code === "APPROVAL_INPUT_DIGEST_MISMATCH" ? 409 : 404)
+          .send({ error: { code: outcome.code } });
+      }
+      return outcome;
+    },
   );
 
   app.delete<{ Params: { turnId: string } }>(
@@ -1002,5 +1218,8 @@ export async function buildServer(options: BuildServerOptions) {
         : reply.status(404).send({ error: { code: "RUN_NOT_FOUND" } });
     },
   );
+  if (options.projectRoutes) {
+    await options.projectRoutes(app);
+  }
   return app;
 }

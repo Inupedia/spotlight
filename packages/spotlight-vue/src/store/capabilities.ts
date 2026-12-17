@@ -1,10 +1,13 @@
 import { getSpotlightUiPrompts } from "../remote/meta.js";
 
-function pickSuggestionChips(params: {
-  sceneLevel: number | null | undefined;
+export interface SuggestedQuestionContext {
+  sceneLevel?: number | null | undefined;
   smallTab?: string | null;
   activeTarget?: string | null;
-}): string[] {
+  [key: string]: unknown;
+}
+
+function pickSuggestionChips(params: SuggestedQuestionContext): string[] {
   const chips = getSpotlightUiPrompts().suggestionChips;
   if (
     params.activeTarget &&
@@ -18,14 +21,29 @@ function pickSuggestionChips(params: {
   if (params.sceneLevel != null && chips[`sceneLevel:${params.sceneLevel}`]?.length) {
     return [...chips[`sceneLevel:${params.sceneLevel}`]!];
   }
+  // Support arbitrary consumer-defined context keys (e.g. `route:/dashboard`, `view:bim`).
+  for (const [key, value] of Object.entries(params)) {
+    if (
+      key === "activeTarget" ||
+      key === "smallTab" ||
+      key === "sceneLevel" ||
+      value == null
+    ) {
+      continue;
+    }
+    if (
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean"
+    ) {
+      const matched = chips[`${key}:${String(value)}`];
+      if (matched?.length) return [...matched];
+    }
+  }
   return chips.default?.length ? [...chips.default] : ["你能做什么"];
 }
 
 /** UI suggestion chips from spotlight-server `/v1/meta/ui-prompts`. */
-export function getSuggestedQuestions(params: {
-  sceneLevel: number | null | undefined;
-  smallTab?: string | null;
-  activeTarget?: string | null;
-}): string[] {
+export function getSuggestedQuestions(params: SuggestedQuestionContext): string[] {
   return pickSuggestionChips(params);
 }

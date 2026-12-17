@@ -294,9 +294,16 @@ describe("Thread / Turn / Item lifecycle API", () => {
 
       expect(itemTypes).toContain("voice_sentence");
       expect(itemTypes).toContain("skill_use");
-      expect(itemTypes.indexOf("voice_sentence")).toBeLessThan(
-        itemTypes.indexOf("agent_message"),
+      expect(itemTypes).toContain("agent_message");
+      // Screen text arrives promptly (dual-track) without waiting for voice rewrite;
+      // voice sentences still finish before turn.completed.
+      const voiceEventIndex = lifecycleEvents.findIndex(
+        (event) =>
+          event.type === "item.completed" &&
+          event.item?.type === "voice_sentence",
       );
+      expect(voiceEventIndex).toBeGreaterThan(-1);
+      expect(voiceEventIndex).toBeLessThan(lifecycleEvents.length - 1);
       expect(lifecycleEvents.at(-1)?.type).toBe("turn.completed");
     } finally {
       await app.close();

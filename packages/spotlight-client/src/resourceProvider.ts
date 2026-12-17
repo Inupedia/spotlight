@@ -1,18 +1,35 @@
 import type {
+  JsonSchemaV1,
   SpotlightResourceRef,
   SpotlightResourceSearchInput,
   SpotlightResourceSearchResult,
   SpotlightSkill,
 } from "@inupedia/spotlight-protocol";
-import { defineTool, type ClientTool } from "./clientTool.js";
+import {
+  defineTool,
+  type ClientTool,
+  type ClientToolExecutionContext,
+} from "./clientTool.js";
 
 export interface SpotlightResourceAction<
   TResource extends SpotlightResourceRef,
+  TParams extends Record<string, unknown> = Record<string, unknown>,
 > {
   /** Public Tool name. Defaults to `${namespace}_${action}`. */
   toolName?: string;
   description: string;
-  handler: (resource: TResource) => unknown | Promise<unknown>;
+  /** Optional extra business parameters merged alongside `query`. */
+  inputSchema?: {
+    properties?: Record<string, JsonSchemaV1>;
+    required?: string[];
+  };
+  /** Optional precondition hook executed automatically before the action runs. */
+  ensure?: () => void | Promise<void>;
+  handler: (
+    resource: TResource,
+    params: TParams,
+    ctx?: ClientToolExecutionContext,
+  ) => unknown | Promise<unknown>;
   tier?: "observe" | "query" | "navigate";
 }
 
@@ -156,6 +173,9 @@ export function defineResourceProvider<TResource extends SpotlightResourceRef>(
   const actionEntries = Object.entries(options.actions ?? {});
   const actionTools = actionEntries.map(([action, definition]) => {
     const toolName = definition.toolName ?? `${namespace}_${action}`;
+    const extraProperties = definition.inputSchema?.properties ?? {};
+    const extraRequired = definition.inputSchema?.required ?? [];
+    const required = Array.from(new Set(["query", ...extraRequired]));
     return defineTool({
       name: toolName,
       description: definition.description,
@@ -163,6 +183,7 @@ export function defineResourceProvider<TResource extends SpotlightResourceRef>(
       tier: definition.tier ?? "navigate",
       sideEffect: "ui",
       replayPolicy: "safe",
+      ensure: definition.ensure,
       resource: {
         namespace,
         operation: "action",
@@ -172,13 +193,27 @@ export function defineResourceProvider<TResource extends SpotlightResourceRef>(
       schema: {
         input: {
           type: "object",
-          properties: { query: { type: "string", minLength: 1 } },
-          required: ["query"],
+          properties: {
+            query: { type: "string", minLength: 1 },
+            ...extraProperties,
+          },
+          required,
           additionalProperties: false,
         },
       },
-      handler: async ({ query }: { query: string }) =>
-        definition.handler(await resolve(query)),
+      handler: async (
+        input: { query: string } & Record<string, unknown>,
+        ctx?: ClientToolExecutionContext,
+      ) => {
+        const { query, ...extra } = input;
+        const resolved = await resolve(query);
+        if (Object.keys(extraProperties).length === 0 && !ctx) {
+          return (definition.handler as (resource: TResource) => unknown)(
+            resolved,
+          );
+        }
+        return definition.handler(resolved, extra, ctx);
+      },
     });
   });
 

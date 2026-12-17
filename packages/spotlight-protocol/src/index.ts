@@ -175,6 +175,8 @@ export interface SpotlightSkill {
   argNames?: string[];
   keywords?: string[];
   responseStrategy?: SpotlightSkillResponseStrategy;
+  /** Declarative multi-lane workflow mode, replacing regex scanning of Markdown bodies. */
+  workflow?: "knowledge_then_action" | "action" | "knowledge";
   assetTypes?: AssetType[];
   capabilityExamples?: string[];
   /** Exact consumer examples bound to one registered tool for ambiguous sibling tools. */
@@ -304,6 +306,19 @@ export interface HostToolResultRequest {
    * the runtime can refresh its view of the page without a second round trip.
    */
   uiContext?: AgentUiContext;
+}
+
+export interface HostToolProgressRequest {
+  correlationId: string;
+  summary: string;
+}
+
+export interface SpotlightToolApprovalRequest {
+  correlationId: string;
+  approved: boolean;
+  /** Optional input digest binding approval to one exact call payload. */
+  inputDigest?: string;
+  reason?: string;
 }
 
 /**

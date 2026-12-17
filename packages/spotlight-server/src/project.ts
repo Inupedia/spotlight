@@ -48,6 +48,7 @@ type ProjectModule = {
   registerProviders?: (
     registry: SpotlightProviderRegistry,
   ) => void | Promise<void>;
+  registerRoutes?: ProjectPack["registerRoutes"];
 };
 
 function interpolateEnvironment(source: string): string {
@@ -167,6 +168,7 @@ export async function loadProjectPack(
     uiPrompts: uiPrompts ?? extension.uiPrompts,
     videoChannels,
     videoStreams: videoStreams ?? extension.videoStreams,
+    registerRoutes: imported?.registerRoutes ?? extension.registerRoutes,
     namedTargetCatalogs: [
       ...(extension.namedTargetCatalogs ?? []),
       ...(videoChannels?.length

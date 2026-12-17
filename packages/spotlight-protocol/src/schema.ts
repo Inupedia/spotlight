@@ -39,6 +39,7 @@ export const SPOTLIGHT_APP_SCHEMA_V1 = {
             "turn.started",
             "item.started",
             "item.updated",
+            "item.delta",
             "item.completed",
             "turn.completed",
             "turn.failed",

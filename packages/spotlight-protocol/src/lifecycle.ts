@@ -89,6 +89,9 @@ export interface SpotlightInitializeResponse {
     cancellation: true;
     threadResume: true;
     eventReplay: true;
+    streamingDeltas?: true;
+    toolProgress?: true;
+    serverApprovals?: true;
   };
   tools: SpotlightToolRuntimeState[];
   skills: SpotlightSkillRuntimeState[];
@@ -182,8 +185,10 @@ export interface SpotlightToolCallItem extends SpotlightItemBase {
   clientRequest?: {
     correlationId: string;
     dispatch: number;
+    inputDigest?: string;
     approvalRequired?: boolean;
     approvalReason?: string;
+    approvalPending?: boolean;
   };
   summary?: string;
   result?: unknown;
@@ -255,6 +260,12 @@ export type SpotlightTurnEvent =
   | (SpotlightEventBase & { type: "turn.started"; turn: SpotlightTurn })
   | (SpotlightEventBase & { type: "item.started"; item: SpotlightItem })
   | (SpotlightEventBase & { type: "item.updated"; item: SpotlightItem })
+  | (SpotlightEventBase & {
+      type: "item.delta";
+      itemId: string;
+      itemType: "agent_message";
+      delta: string;
+    })
   | (SpotlightEventBase & { type: "item.completed"; item: SpotlightItem })
   | (SpotlightEventBase & {
       type: "turn.completed";

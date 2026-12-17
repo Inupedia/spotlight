@@ -4,12 +4,16 @@ import * as t from "@babel/types";
 import MagicString from "magic-string";
 import type { Plugin } from "vite";
 import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 export interface SpotlightClientToolsOptions {
   include?: string | RegExp;
   projectId?: string;
   frontendBuildId?: string;
   manifestFileName?: string;
+  /** Optional path alias map (defaults to resolving `@/` to nearest `src/`). */
+  aliases?: Record<string, string>;
 }
 
 type JsonSchema = Record<string, unknown>;
@@ -18,34 +22,473 @@ const traverseAst = ((
   traverseImport as unknown as { default?: typeof traverseImport }
 ).default ?? traverseImport) as typeof traverseImport;
 
+interface ModuleTypeIndex {
+  filePath: string;
+  aliases: Map<string, t.TSType>;
+  interfaces: Map<string, t.TSInterfaceDeclaration>;
+  constArrays: Map<string, t.ArrayExpression>;
+  imports: Map<string, { source: string; imported: string }>;
+  reExports: Map<string, { source: string; imported: string }>;
+  starExports: string[];
+}
+
+interface TypeResolutionContext {
+  currentFile: string;
+  moduleCache: Map<string, ModuleTypeIndex>;
+  visiting: Set<string>;
+  aliasMap?: Record<string, string>;
+}
+
+function findNearestSrcDir(fromFile: string): string | null {
+  let dir = dirname(fromFile);
+  for (let depth = 0; depth < 12; depth += 1) {
+    const candidate = resolve(dir, "src");
+    if (existsSync(candidate) && statSync(candidate).isDirectory()) {
+      return candidate;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function resolveImportFilePath(
+  fromFile: string,
+  specifier: string,
+  aliasMap?: Record<string, string>,
+): string | null {
+  let basePath: string | null = null;
+  if (specifier.startsWith(".") || specifier.startsWith("/")) {
+    basePath = specifier.startsWith("/")
+      ? specifier
+      : resolve(dirname(fromFile), specifier);
+  } else if (aliasMap) {
+    for (const [prefix, target] of Object.entries(aliasMap)) {
+      if (specifier.startsWith(prefix)) {
+        basePath = resolve(target, specifier.slice(prefix.length));
+        break;
+      }
+    }
+  }
+  if (!basePath && specifier.startsWith("@/")) {
+    const srcDir = findNearestSrcDir(fromFile);
+    if (srcDir) {
+      basePath = resolve(srcDir, specifier.slice(2));
+    }
+  }
+  if (!basePath) return null;
+
+  const stripped = basePath.replace(/\.(?:mjs|cjs|jsx|js)$/u, "");
+  const candidates = [
+    basePath,
+    `${stripped}.ts`,
+    `${stripped}.tsx`,
+    `${stripped}.mts`,
+    `${stripped}.d.ts`,
+    resolve(stripped, "index.ts"),
+    resolve(stripped, "index.tsx"),
+    resolve(stripped, "index.d.ts"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate) && statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // ignore invalid path
+    }
+  }
+  return null;
+}
+
+function unwrapConstArrayExpression(
+  node: t.Expression | null | undefined,
+): t.ArrayExpression | null {
+  if (!node) return null;
+  if (t.isArrayExpression(node)) return node;
+  if (t.isTSAsExpression(node) || t.isTSSatisfiesExpression(node)) {
+    return unwrapConstArrayExpression(node.expression);
+  }
+  return null;
+}
+
+function indexProgramTypes(
+  ast: t.File,
+  filePath: string,
+): ModuleTypeIndex {
+  const aliases = new Map<string, t.TSType>();
+  const interfaces = new Map<string, t.TSInterfaceDeclaration>();
+  const constArrays = new Map<string, t.ArrayExpression>();
+  const imports = new Map<string, { source: string; imported: string }>();
+  const reExports = new Map<string, { source: string; imported: string }>();
+  const starExports: string[] = [];
+
+  const indexVariableDeclaration = (decl: t.VariableDeclaration) => {
+    for (const declarator of decl.declarations) {
+      if (!t.isIdentifier(declarator.id)) continue;
+      const arr = unwrapConstArrayExpression(declarator.init);
+      if (arr) constArrays.set(declarator.id.name, arr);
+    }
+  };
+
+  for (const stmt of ast.program.body) {
+    if (t.isTSTypeAliasDeclaration(stmt)) {
+      aliases.set(stmt.id.name, stmt.typeAnnotation);
+    } else if (t.isTSInterfaceDeclaration(stmt)) {
+      interfaces.set(stmt.id.name, stmt);
+    } else if (t.isVariableDeclaration(stmt)) {
+      indexVariableDeclaration(stmt);
+    } else if (t.isExportNamedDeclaration(stmt)) {
+      if (stmt.declaration) {
+        if (t.isTSTypeAliasDeclaration(stmt.declaration)) {
+          aliases.set(stmt.declaration.id.name, stmt.declaration.typeAnnotation);
+        } else if (t.isTSInterfaceDeclaration(stmt.declaration)) {
+          interfaces.set(stmt.declaration.id.name, stmt.declaration);
+        } else if (t.isVariableDeclaration(stmt.declaration)) {
+          indexVariableDeclaration(stmt.declaration);
+        }
+      }
+      if (stmt.source) {
+        for (const spec of stmt.specifiers) {
+          if (t.isExportSpecifier(spec)) {
+            const exportedName = t.isIdentifier(spec.exported)
+              ? spec.exported.name
+              : spec.exported.value;
+            reExports.set(exportedName, {
+              source: stmt.source.value,
+              imported: spec.local.name,
+            });
+          }
+        }
+      }
+    } else if (t.isExportAllDeclaration(stmt)) {
+      starExports.push(stmt.source.value);
+    } else if (t.isImportDeclaration(stmt)) {
+      for (const spec of stmt.specifiers) {
+        if (t.isImportSpecifier(spec)) {
+          const importedName = t.isIdentifier(spec.imported)
+            ? spec.imported.name
+            : spec.imported.value;
+          imports.set(spec.local.name, {
+            source: stmt.source.value,
+            imported: importedName,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    filePath,
+    aliases,
+    interfaces,
+    constArrays,
+    imports,
+    reExports,
+    starExports,
+  };
+}
+
+function resolveConstArrayValues(
+  name: string,
+  ctx: TypeResolutionContext,
+): Array<string | number | boolean> | null {
+  const visitKey = `${ctx.currentFile}#constArray:${name}`;
+  if (ctx.visiting.has(visitKey)) return null;
+  const mod = ctx.moduleCache.get(ctx.currentFile);
+  if (!mod) return null;
+  ctx.visiting.add(visitKey);
+  try {
+    const arr = mod.constArrays.get(name);
+    if (arr) {
+      const out: Array<string | number | boolean> = [];
+      for (const el of arr.elements) {
+        if (!el) return null;
+        if (t.isStringLiteral(el) || t.isNumericLiteral(el) || t.isBooleanLiteral(el)) {
+          out.push(el.value);
+        } else if (
+          t.isUnaryExpression(el) &&
+          el.operator === "-" &&
+          t.isNumericLiteral(el.argument)
+        ) {
+          out.push(-el.argument.value);
+        } else if (t.isSpreadElement(el) && t.isIdentifier(el.argument)) {
+          const spreadValues = resolveConstArrayValues(el.argument.name, ctx);
+          if (!spreadValues) return null;
+          out.push(...spreadValues);
+        } else {
+          return null;
+        }
+      }
+      return out;
+    }
+    const imported = mod.imports.get(name) ?? mod.reExports.get(name);
+    if (imported) {
+      const targetFile = resolveImportFilePath(
+        ctx.currentFile,
+        imported.source,
+        ctx.aliasMap,
+      );
+      if (!targetFile) return null;
+      const targetMod = loadModuleTypeIndex(targetFile, ctx);
+      if (!targetMod) return null;
+      return resolveConstArrayValues(imported.imported, {
+        ...ctx,
+        currentFile: targetFile,
+      });
+    }
+    return null;
+  } finally {
+    ctx.visiting.delete(visitKey);
+  }
+}
+
+function loadModuleTypeIndex(
+  filePath: string,
+  ctx: TypeResolutionContext,
+): ModuleTypeIndex | null {
+  const cached = ctx.moduleCache.get(filePath);
+  if (cached) return cached;
+  try {
+    const source = readFileSync(filePath, "utf8");
+    const ast = parse(source, {
+      sourceType: "module",
+      plugins: ["typescript", "jsx"],
+      sourceFilename: filePath,
+    });
+    const indexed = indexProgramTypes(ast, filePath);
+    ctx.moduleCache.set(filePath, indexed);
+    return indexed;
+  } catch {
+    return null;
+  }
+}
+
+function resolveNamedTypeSchema(
+  typeName: string,
+  ctx: TypeResolutionContext,
+): JsonSchema | null {
+  const visitKey = `${ctx.currentFile}#${typeName}`;
+  if (ctx.visiting.has(visitKey)) {
+    throw new Error(`circular TypeScript type reference: ${typeName}`);
+  }
+  const mod = ctx.moduleCache.get(ctx.currentFile);
+  if (!mod) return null;
+
+  ctx.visiting.add(visitKey);
+  try {
+    const alias = mod.aliases.get(typeName);
+    if (alias) {
+      return schemaFromType(alias, ctx);
+    }
+    const iface = mod.interfaces.get(typeName);
+    if (iface) {
+      return schemaFromInterface(iface, ctx);
+    }
+    const imported = mod.imports.get(typeName) ?? mod.reExports.get(typeName);
+    if (imported) {
+      const targetFile = resolveImportFilePath(
+        ctx.currentFile,
+        imported.source,
+        ctx.aliasMap,
+      );
+      if (!targetFile) return null;
+      const targetMod = loadModuleTypeIndex(targetFile, ctx);
+      if (!targetMod) return null;
+      return resolveNamedTypeSchema(imported.imported, {
+        ...ctx,
+        currentFile: targetFile,
+      });
+    }
+    for (const starSource of mod.starExports) {
+      const targetFile = resolveImportFilePath(
+        ctx.currentFile,
+        starSource,
+        ctx.aliasMap,
+      );
+      if (!targetFile) continue;
+      const targetMod = loadModuleTypeIndex(targetFile, ctx);
+      if (!targetMod) continue;
+      const resolved = resolveNamedTypeSchema(typeName, {
+        ...ctx,
+        currentFile: targetFile,
+      });
+      if (resolved) return resolved;
+    }
+    return null;
+  } finally {
+    ctx.visiting.delete(visitKey);
+  }
+}
+
+function extractStringKeys(node: t.TSType, ctx: TypeResolutionContext): string[] {
+  const schema = schemaFromType(node, ctx);
+  if (typeof schema.const === "string") return [schema.const];
+  if (
+    schema.type === "string" &&
+    Array.isArray(schema.enum) &&
+    schema.enum.every((item): item is string => typeof item === "string")
+  ) {
+    return schema.enum;
+  }
+  throw new Error("utility type key parameter must be a string literal or union of string literals");
+}
+
+function schemaFromInterface(
+  iface: t.TSInterfaceDeclaration,
+  ctx: TypeResolutionContext,
+): JsonSchema {
+  const properties: Record<string, JsonSchema> = {};
+  const required = new Set<string>();
+
+  for (const ext of iface.extends ?? []) {
+    if (!t.isIdentifier(ext.expression)) {
+      throw new Error(`unsupported interface extends expression: ${ext.expression.type}`);
+    }
+    const base = resolveNamedTypeSchema(ext.expression.name, ctx);
+    if (!base || base.type !== "object" || typeof base.properties !== "object") {
+      throw new Error(`cannot resolve base interface: ${ext.expression.name}`);
+    }
+    Object.assign(properties, base.properties as Record<string, JsonSchema>);
+    if (Array.isArray(base.required)) {
+      for (const req of base.required) {
+        if (typeof req === "string") required.add(req);
+      }
+    }
+  }
+
+  for (const member of iface.body.body) {
+    if (!t.isTSPropertySignature(member) || !member.typeAnnotation) {
+      throw new Error("only typed object properties are supported");
+    }
+    const key = t.isIdentifier(member.key)
+      ? member.key.name
+      : t.isStringLiteral(member.key)
+        ? member.key.value
+        : null;
+    if (!key) throw new Error("computed property names are unsupported");
+    properties[key] = schemaFromType(member.typeAnnotation.typeAnnotation, ctx);
+    if (member.optional) required.delete(key);
+    else required.add(key);
+  }
+
+  return {
+    type: "object",
+    properties,
+    additionalProperties: false,
+    ...(required.size ? { required: [...required] } : {}),
+  };
+}
+
 function literalSchema(node: t.TSLiteralType): JsonSchema {
   const value = node.literal;
   if (t.isStringLiteral(value)) return { type: "string", const: value.value };
   if (t.isNumericLiteral(value)) return { type: "number", const: value.value };
+  if (
+    t.isUnaryExpression(value) &&
+    value.operator === "-" &&
+    t.isNumericLiteral(value.argument)
+  ) {
+    return { type: "number", const: -value.argument.value };
+  }
   if (t.isBooleanLiteral(value)) return { type: "boolean", const: value.value };
   throw new Error("unsupported literal type");
 }
 
-function schemaFromType(node: t.TSType): JsonSchema {
+function schemaFromType(
+  node: t.TSType,
+  ctx: TypeResolutionContext,
+): JsonSchema {
+  if (t.isTSParenthesizedType(node)) {
+    return schemaFromType(node.typeAnnotation, ctx);
+  }
+  if (t.isTSIndexedAccessType(node) && t.isTSNumberKeyword(node.indexType)) {
+    const unwrapped = t.isTSParenthesizedType(node.objectType)
+      ? node.objectType.typeAnnotation
+      : node.objectType;
+    if (t.isTSTypeQuery(unwrapped) && t.isIdentifier(unwrapped.exprName)) {
+      const values = resolveConstArrayValues(unwrapped.exprName.name, ctx);
+      if (values && values.length > 0) {
+        if (values.every((v): v is string => typeof v === "string")) {
+          return { type: "string", enum: values };
+        }
+        if (values.every((v): v is number => typeof v === "number")) {
+          return {
+            type: values.every((v) => Number.isInteger(v)) ? "integer" : "number",
+            enum: values,
+          };
+        }
+      }
+    }
+  }
   if (t.isTSStringKeyword(node)) return { type: "string" };
   if (t.isTSNumberKeyword(node)) return { type: "number" };
   if (t.isTSBooleanKeyword(node)) return { type: "boolean" };
-  if (t.isTSNullKeyword(node) || t.isTSVoidKeyword(node))
+  if (
+    t.isTSNullKeyword(node) ||
+    t.isTSVoidKeyword(node) ||
+    t.isTSUndefinedKeyword(node)
+  ) {
     return { type: "null" };
+  }
   if (t.isTSUnknownKeyword(node) || t.isTSAnyKeyword(node)) return {};
   if (t.isTSLiteralType(node)) return literalSchema(node);
   if (t.isTSArrayType(node)) {
-    return { type: "array", items: schemaFromType(node.elementType) };
+    return { type: "array", items: schemaFromType(node.elementType, ctx) };
   }
   if (t.isTSUnionType(node)) {
-    const variants = node.types.map(schemaFromType);
+    const nonUndefined = node.types.filter((item) => !t.isTSUndefinedKeyword(item));
+    const variants = (nonUndefined.length ? nonUndefined : node.types).map((item) =>
+      schemaFromType(item, ctx),
+    );
     const stringValues = variants
       .map((variant) => variant.const)
       .filter((value): value is string => typeof value === "string");
     if (stringValues.length === variants.length) {
       return { type: "string", enum: stringValues };
     }
+    const numberValues = variants
+      .map((variant) => variant.const)
+      .filter((value): value is number => typeof value === "number");
+    if (numberValues.length === variants.length) {
+      return {
+        type: numberValues.every((value) => Number.isInteger(value))
+          ? "integer"
+          : "number",
+        enum: numberValues,
+      };
+    }
+    const booleanValues = variants
+      .map((variant) => variant.const)
+      .filter((value): value is boolean => typeof value === "boolean");
+    if (booleanValues.length === variants.length) {
+      return { type: "boolean" };
+    }
+    if (variants.length === 1) return variants[0]!;
     return { anyOf: variants };
+  }
+  if (t.isTSIntersectionType(node)) {
+    const parts = node.types.map((item) => schemaFromType(item, ctx));
+    const properties: Record<string, JsonSchema> = {};
+    const required = new Set<string>();
+    for (const part of parts) {
+      if (part.type !== "object" || typeof part.properties !== "object") {
+        throw new Error("intersection types are only supported for object shapes");
+      }
+      Object.assign(properties, part.properties as Record<string, JsonSchema>);
+      if (Array.isArray(part.required)) {
+        for (const req of part.required) {
+          if (typeof req === "string") required.add(req);
+        }
+      }
+    }
+    return {
+      type: "object",
+      properties,
+      additionalProperties: false,
+      ...(required.size ? { required: [...required] } : {}),
+    };
   }
   if (t.isTSTypeLiteral(node)) {
     const properties: Record<string, JsonSchema> = {};
@@ -60,7 +503,7 @@ function schemaFromType(node: t.TSType): JsonSchema {
           ? member.key.value
           : null;
       if (!key) throw new Error("computed property names are unsupported");
-      properties[key] = schemaFromType(member.typeAnnotation.typeAnnotation);
+      properties[key] = schemaFromType(member.typeAnnotation.typeAnnotation, ctx);
       if (!member.optional) required.push(key);
     }
     return {
@@ -69,6 +512,77 @@ function schemaFromType(node: t.TSType): JsonSchema {
       additionalProperties: false,
       ...(required.length ? { required } : {}),
     };
+  }
+  if (t.isTSTypeReference(node) && t.isIdentifier(node.typeName)) {
+    const name = node.typeName.name;
+    const typeParams = node.typeParameters?.params ?? [];
+    if ((name === "Array" || name === "ReadonlyArray") && typeParams.length === 1) {
+      return { type: "array", items: schemaFromType(typeParams[0]!, ctx) };
+    }
+    if (name === "Readonly" && typeParams.length === 1) {
+      return schemaFromType(typeParams[0]!, ctx);
+    }
+    if (name === "Partial" && typeParams.length === 1) {
+      const inner = schemaFromType(typeParams[0]!, ctx);
+      if (inner.type !== "object") {
+        throw new Error("Partial<T> requires an object type");
+      }
+      const copy = { ...inner };
+      delete copy.required;
+      return copy;
+    }
+    if (name === "Required" && typeParams.length === 1) {
+      const inner = schemaFromType(typeParams[0]!, ctx);
+      if (inner.type !== "object" || !inner.properties || typeof inner.properties !== "object") {
+        throw new Error("Required<T> requires an object type");
+      }
+      const keys = Object.keys(inner.properties as Record<string, unknown>);
+      return {
+        ...inner,
+        ...(keys.length ? { required: keys } : {}),
+      };
+    }
+    if ((name === "Pick" || name === "Omit") && typeParams.length === 2) {
+      const inner = schemaFromType(typeParams[0]!, ctx);
+      if (inner.type !== "object" || !inner.properties || typeof inner.properties !== "object") {
+        throw new Error(`${name}<T, K> requires an object type`);
+      }
+      const keySet = new Set(extractStringKeys(typeParams[1]!, ctx));
+      const nextProps: Record<string, JsonSchema> = {};
+      for (const [k, v] of Object.entries(inner.properties as Record<string, JsonSchema>)) {
+        const keep = name === "Pick" ? keySet.has(k) : !keySet.has(k);
+        if (keep) nextProps[k] = v;
+      }
+      const nextRequired = (Array.isArray(inner.required) ? inner.required : []).filter(
+        (k): k is string => typeof k === "string" && k in nextProps,
+      );
+      return {
+        type: "object",
+        properties: nextProps,
+        additionalProperties: false,
+        ...(nextRequired.length ? { required: nextRequired } : {}),
+      };
+    }
+    if (name === "Record" && typeParams.length === 2) {
+      const valueSchema = schemaFromType(typeParams[1]!, ctx);
+      if (t.isTSStringKeyword(typeParams[0]!)) {
+        return { type: "object", additionalProperties: valueSchema };
+      }
+      const keys = extractStringKeys(typeParams[0]!, ctx);
+      const properties: Record<string, JsonSchema> = {};
+      for (const key of keys) properties[key] = valueSchema;
+      return {
+        type: "object",
+        properties,
+        required: keys,
+        additionalProperties: false,
+      };
+    }
+    if (typeParams.length === 0) {
+      const resolved = resolveNamedTypeSchema(name, ctx);
+      if (resolved) return resolved;
+    }
+    throw new Error(`unsupported TypeScript type reference: ${name}`);
   }
   throw new Error(`unsupported TypeScript type: ${node.type}`);
 }
@@ -87,23 +601,31 @@ function handlerFunction(
 
 function inputSchema(
   fn: t.ArrowFunctionExpression | t.FunctionExpression,
+  ctx: TypeResolutionContext,
 ): JsonSchema {
   if (fn.params.length === 0) {
     return { type: "object", properties: {}, additionalProperties: false };
   }
   if (
-    fn.params.length !== 1 ||
+    fn.params.length > 2 ||
     (!t.isIdentifier(fn.params[0]) && !t.isObjectPattern(fn.params[0]))
   ) {
-    throw new Error("handler must have zero parameters or one typed parameter");
+    throw new Error(
+      "handler must have zero parameters, one typed input parameter, or (input, ctx)",
+    );
   }
   const paramAnnotation = fn.params[0].typeAnnotation;
   const annotation = t.isTSTypeAnnotation(paramAnnotation)
     ? paramAnnotation.typeAnnotation
     : undefined;
-  if (!annotation)
+  if (!annotation) {
+    // Allow `(_input, ctx)` when first param is intentionally unused placeholder starting with `_`
+    if (t.isIdentifier(fn.params[0]) && fn.params[0].name.startsWith("_")) {
+      return { type: "object", properties: {}, additionalProperties: false };
+    }
     throw new Error("handler input parameter needs a TypeScript type");
-  return schemaFromType(annotation);
+  }
+  return schemaFromType(annotation, ctx);
 }
 
 function hasValueReturn(
@@ -122,6 +644,7 @@ function hasValueReturn(
 
 function outputSchema(
   fn: t.ArrowFunctionExpression | t.FunctionExpression,
+  ctx: TypeResolutionContext,
 ): JsonSchema {
   const annotation = t.isTSTypeAnnotation(fn.returnType)
     ? fn.returnType.typeAnnotation
@@ -132,9 +655,9 @@ function outputSchema(
       t.isIdentifier(annotation.typeName, { name: "Promise" }) &&
       annotation.typeParameters?.params.length === 1
     ) {
-      return schemaFromType(annotation.typeParameters.params[0]);
+      return schemaFromType(annotation.typeParameters.params[0], ctx);
     }
-    return schemaFromType(annotation);
+    return schemaFromType(annotation, ctx);
   }
   if (!hasValueReturn(fn)) return { type: "null" };
   throw new Error(
@@ -507,14 +1030,40 @@ function emitResourceProviderDescriptors(
         `Cannot emit Resource Provider action ${action}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    let extraProperties: Record<string, unknown> = {};
+    let extraRequired: string[] = [];
+    const inputSchemaProp = objectProperty(definition, "inputSchema");
+    if (inputSchemaProp && t.isObjectProperty(inputSchemaProp)) {
+      try {
+        const parsed = staticJsonValue(inputSchemaProp.value, path) as {
+          properties?: Record<string, unknown>;
+          required?: string[];
+        };
+        if (parsed?.properties && typeof parsed.properties === "object") {
+          extraProperties = parsed.properties;
+        }
+        if (Array.isArray(parsed?.required)) {
+          extraRequired = parsed.required.filter(
+            (item): item is string => typeof item === "string",
+          );
+        }
+      } catch (error) {
+        throw path.buildCodeFrameError(
+          `Cannot emit Resource Provider action ${action} inputSchema: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
     onDescriptor?.({
       ...base,
       name: toolName,
       description: actionDescription,
       inputSchema: {
         type: "object",
-        properties: { query: { type: "string", minLength: 1 } },
-        required: ["query"],
+        properties: {
+          query: { type: "string", minLength: 1 },
+          ...extraProperties,
+        },
+        required: Array.from(new Set(["query", ...extraRequired])),
         additionalProperties: false,
       },
       tier,
@@ -534,6 +1083,7 @@ export function transformSpotlightClientTools(
   code: string,
   id: string,
   onDescriptor?: (descriptor: BuildDescriptor) => void,
+  options?: { aliases?: Record<string, string> },
 ) {
   if (
     !code.includes("defineClientTool") &&
@@ -541,11 +1091,20 @@ export function transformSpotlightClientTools(
   ) {
     return null;
   }
+  const cleanId = id.split("?", 1)[0]!;
   const ast = parse(code, {
     sourceType: "module",
     plugins: ["typescript", "jsx"],
-    sourceFilename: id,
+    sourceFilename: cleanId,
   });
+  const moduleCache = new Map<string, ModuleTypeIndex>();
+  moduleCache.set(cleanId, indexProgramTypes(ast, cleanId));
+  const typeCtx: TypeResolutionContext = {
+    currentFile: cleanId,
+    moduleCache,
+    visiting: new Set<string>(),
+    aliasMap: options?.aliases,
+  };
   const edits: Array<
     | { kind: "insert"; position: number; text: string }
     | { kind: "replace"; start: number; end: number; text: string }
@@ -604,7 +1163,10 @@ export function transformSpotlightClientTools(
       let schema: { input: JsonSchema; output?: JsonSchema } | undefined;
       if (!hasExplicitSchema) {
         try {
-          schema = { input: inputSchema(fn), output: outputSchema(fn) };
+          schema = {
+            input: inputSchema(fn, typeCtx),
+            output: outputSchema(fn, typeCtx),
+          };
         } catch (error) {
           throw path.buildCodeFrameError(
             `Cannot infer schema for ${path.node.id.name}: ${error instanceof Error ? error.message : String(error)}. Add { schema: { input, output } } as the second argument.`,
@@ -724,9 +1286,14 @@ export default function spotlightClientTools(
     },
     transform(code, id) {
       if (!shouldInclude(id, include)) return null;
-      return transformSpotlightClientTools(code, id, (descriptor) => {
-        descriptors.set(descriptor.name, descriptor);
-      });
+      return transformSpotlightClientTools(
+        code,
+        id,
+        (descriptor) => {
+          descriptors.set(descriptor.name, descriptor);
+        },
+        { aliases: options.aliases },
+      );
     },
     generateBundle() {
       if (!productionBuild) return;
@@ -736,11 +1303,15 @@ export default function spotlightClientTools(
         );
       }
       const unsupported = [...descriptors.values()]
-        .filter((descriptor) => descriptor.tier === "mutate")
+        .filter(
+          (descriptor) =>
+            descriptor.tier === "mutate" &&
+            descriptor.requiresConfirmation !== true,
+        )
         .map((descriptor) => descriptor.name);
       if (unsupported.length > 0) {
         throw new Error(
-          `spotlightClientTools: the runtime cannot dispatch "mutate" tier tools yet: ${unsupported.join(", ")}. See docs/design/capability-protocol-v2.md.`,
+          `spotlightClientTools: "mutate" tier tools must set requiresConfirmation: true: ${unsupported.join(", ")}.`,
         );
       }
       const unsigned = {

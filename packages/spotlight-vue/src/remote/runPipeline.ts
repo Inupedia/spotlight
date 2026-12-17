@@ -30,11 +30,7 @@ import {
   ensureHostToolsManifest,
   executeRemoteHostTool,
 } from "./hostToolRunner.js";
-import {
-  buildSpotlightJsonHeaders,
-  getSpotlightProjectId,
-  getSpotlightServerBase,
-} from "./httpConfig.js";
+import { getSpotlightProjectId } from "./httpConfig.js";
 import { ensureSpotlightMeta } from "./meta.js";
 import type { SpotlightPipelineRunOutcome } from "./types.js";
 
@@ -679,6 +675,28 @@ export async function applyLifecycleEvent(
     );
     return;
   }
+  if (event.type === "item.delta") {
+    completeStepIfPresent(api, SPOTLIGHT_PIPELINE_STEP_IDS.understand);
+    completeStepIfPresent(api, SPOTLIGHT_PIPELINE_STEP_IDS.gather);
+    completeStepIfPresent(api, SPOTLIGHT_PIPELINE_STEP_IDS.act);
+    const step = ensureStep(api, SPOTLIGHT_PIPELINE_STEP_IDS.answer, "回答");
+    if (step.status !== "active") {
+      api.setStep(SPOTLIGHT_PIPELINE_STEP_IDS.answer, "active", step.content ?? "");
+    }
+    if (typeof api.appendChunkToStep === "function") {
+      api.appendChunkToStep(SPOTLIGHT_PIPELINE_STEP_IDS.answer, event.delta);
+    } else {
+      const current =
+        api.getSteps().find((s) => s.id === SPOTLIGHT_PIPELINE_STEP_IDS.answer)
+          ?.content ?? "";
+      api.setStep(
+        SPOTLIGHT_PIPELINE_STEP_IDS.answer,
+        "active",
+        `${current}${event.delta}`,
+      );
+    }
+    return;
+  }
   if (event.type === "item.started" || event.type === "item.updated" || event.type === "item.completed") {
     const item = event.item;
     if (item.type === "reasoning") {
@@ -747,7 +765,15 @@ export async function applyLifecycleEvent(
       completeStepIfPresent(api, SPOTLIGHT_PIPELINE_STEP_IDS.gather);
       completeStepIfPresent(api, SPOTLIGHT_PIPELINE_STEP_IDS.act);
       ensureStep(api, SPOTLIGHT_PIPELINE_STEP_IDS.answer, "回答");
-      api.setStep(SPOTLIGHT_PIPELINE_STEP_IDS.answer, "done", item.text.trim());
+      const nextStatus =
+        event.type === "item.completed" || item.status === "completed"
+          ? "done"
+          : "active";
+      const existing =
+        api.getSteps().find((s) => s.id === SPOTLIGHT_PIPELINE_STEP_IDS.answer)
+          ?.content ?? "";
+      const nextText = item.text.trim() || existing;
+      api.setStep(SPOTLIGHT_PIPELINE_STEP_IDS.answer, nextStatus, nextText);
       return;
     }
     if (item.type === "voice_sentence") {
@@ -763,87 +789,6 @@ export async function applyLifecycleEvent(
   }
 }
 
-async function postHostResult(params: {
-  runId: string;
-  correlationId: string;
-  result: Awaited<ReturnType<typeof executeRemoteHostTool>>;
-  signal?: AbortSignal;
-}) {
-  await fetch(
-    `${getSpotlightServerBase()}/v1/runs/${encodeURIComponent(params.runId)}/host-results`,
-    {
-      method: "POST",
-      headers: buildSpotlightJsonHeaders(),
-      body: JSON.stringify({
-        correlationId: params.correlationId,
-        success: params.result.success,
-        output: params.result.data,
-        error: params.result.error,
-        errorCode: params.result.errorCode,
-        trace: params.result.trace,
-        // Free observation: the page just changed, so tell the agent what it
-        // looks like now instead of making it plan against the pre-call state.
-        uiContext: getSpotlightConfig().getUiContext?.() ?? undefined,
-      }),
-      signal: params.signal,
-    },
-  );
-}
-
-type SequencedRunEvent = RemoteRunEvent & { seq?: number };
-
-function parseSseChunk(buffer: string): {
-  events: SequencedRunEvent[];
-  rest: string;
-} {
-  const frames = buffer.split(/\n\n/u);
-  const rest = frames.pop() ?? "";
-  const events = frames.flatMap((frame) => {
-    const lines = frame.split(/\n/u);
-    const dataLine = lines.find((line) => line.startsWith("data: "));
-    if (!dataLine) return [];
-    const idLine = lines.find((line) => line.startsWith("id: "));
-    const seq = idLine ? Number.parseInt(idLine.slice(4), 10) : Number.NaN;
-    try {
-      const event = JSON.parse(dataLine.slice(6)) as SequencedRunEvent;
-      return [Number.isFinite(seq) ? { ...event, seq } : event];
-    } catch {
-      return [];
-    }
-  });
-  return { events, rest };
-}
-
-const SSE_RECONNECT_ATTEMPTS = 6;
-const SSE_RECONNECT_BASE_MS = 400;
-
-async function openRunEventStream(
-  runId: string,
-  afterSeq: number,
-  signal?: AbortSignal,
-): Promise<Response> {
-  const query = afterSeq > 0 ? `?lastEventId=${afterSeq}` : "";
-  const response = await fetch(
-    `${getSpotlightServerBase()}/v1/runs/${encodeURIComponent(runId)}/events${query}`,
-    { headers: buildSpotlightJsonHeaders(), signal },
-  );
-  if (response.status === 410) {
-    throw new Error("Spotlight 后端已不再保留这次运行的记录，请重新提问。");
-  }
-  if (!response.ok || !response.body) {
-    throw new Error(`Spotlight 后端事件流连接失败：${response.status}`);
-  }
-  return response;
-}
-
-function reconnectDelay(attempt: number): number {
-  return Math.min(SSE_RECONNECT_BASE_MS * 2 ** attempt, 5_000);
-}
-
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 export async function warmupSpotlightRemoteContext(
   signal?: AbortSignal,
 ): Promise<void> {
@@ -852,6 +797,8 @@ export async function warmupSpotlightRemoteContext(
     ensureSpotlightMeta(signal),
   ]);
 }
+
+const MAX_FALLBACK_CONVERSATION_HISTORY = 12;
 
 async function buildRemotePayload(
   userQuestion: string,
@@ -871,6 +818,9 @@ async function buildRemotePayload(
     );
   }
   const hostManifest = await ensureHostToolsManifest(signal);
+  const recentHistory = Array.isArray(session.conversationHistory)
+    ? session.conversationHistory.slice(-MAX_FALLBACK_CONVERSATION_HISTORY)
+    : [];
   return {
     hostManifest,
     payload: {
@@ -888,7 +838,7 @@ async function buildRemotePayload(
         pendingTask: session.pendingTask,
         conversationSummary: session.conversationSummary,
         summarizedTurnCount: session.summarizedTurnCount,
-        conversationHistory: session.conversationHistory,
+        conversationHistory: recentHistory,
         lastAssistantReply: session.getLastAssistantContent(),
         invokedSkills: session.invokedSkills,
         skillPermissionGrants: session.skillPermissionGrants,
@@ -928,6 +878,7 @@ export async function runRemoteSpotlightPipeline(
   const session = useAgentSessionStore();
   const thread = await client.startThread(session.sessionId, signal);
   const turn = await client.startTurn(thread.id, payload, signal);
+  const submitted = new Set<string>();
   if (signal) {
     activeRunBySignal.set(signal, turn.id);
     signal.addEventListener(
@@ -956,8 +907,11 @@ export async function runRemoteSpotlightPipeline(
       (event.type === "item.started" || event.type === "item.updated") &&
       event.item.type === "tool_call" &&
       event.item.status === "waiting_for_client" &&
-      event.item.clientRequest
+      event.item.clientRequest &&
+      !submitted.has(event.item.clientRequest.correlationId)
     ) {
+      const correlationId = event.item.clientRequest.correlationId;
+      submitted.add(correlationId);
       const call = {
         id: event.item.id,
         name: event.item.tool,
@@ -973,8 +927,43 @@ export async function runRemoteSpotlightPipeline(
           reason: event.item.clientRequest.approvalReason,
         }),
       );
+      if (approvalRequired) {
+        await client
+          .submitToolApproval(
+            turn.id,
+            {
+              correlationId,
+              approved,
+              inputDigest: event.item.clientRequest.inputDigest,
+            },
+            signal,
+          )
+          .catch(() => undefined);
+      }
+      const onProgress = (summary: string) => {
+        const clean = summary.trim();
+        if (!clean) return;
+        const stepId = ensureLaneForTool(api, call.name, lookup);
+        api.appendToolCallsToStep(stepId, [
+          {
+            id: call.id,
+            name: call.name,
+            displayName: call.displayName,
+            argsText: JSON.stringify(call.input ?? {}, null, 2),
+            summary: clean,
+            status: "running",
+          },
+        ]);
+        void client
+          .submitToolProgress(turn.id, { correlationId, summary: clean }, signal)
+          .catch(() => undefined);
+      };
       const result: import("../types/toolResult.js").ToolResult<unknown> = approved
-        ? await executeRemoteHostTool(call, api, { allowedHostNames })
+        ? await executeRemoteHostTool(call, api, {
+            allowedHostNames,
+            onProgress,
+            signal,
+          })
         : {
             success: false as const,
             error: "Tool execution was not approved",
@@ -984,7 +973,7 @@ export async function runRemoteSpotlightPipeline(
           };
       settleHostToolCall(api, call, result, lookup);
       await client.submitToolResult(turn.id, {
-        correlationId: event.item.clientRequest.correlationId,
+        correlationId,
         success: result.success,
         output: result.data,
         error: result.error,
@@ -994,7 +983,9 @@ export async function runRemoteSpotlightPipeline(
       }, signal);
       continue;
     }
-    await paintYield();
+    if (event.type !== "item.delta") {
+      await paintYield();
+    }
     if (event.type === "turn.failed") {
       throw new Error(event.error.message);
     }
@@ -1013,11 +1004,6 @@ export async function runRemoteSpotlightPipeline(
     }
   }
   return { command: null };
-}
-
-/** A closed socket is recoverable; anything the server told us is not. */
-function isTransportError(error: unknown): boolean {
-  return error instanceof TypeError || error instanceof DOMException;
 }
 
 export async function cancelRemoteSpotlightRun(runId: string) {

@@ -2,6 +2,8 @@
 export interface SpotlightClientConfig {
   serverUrl: string;
   apiKey?: string;
+  /** Optional dynamic bearer token provider (e.g. short-lived BFF-minted Scoped JWT). */
+  getAuthToken?: () => string | undefined | Promise<string | undefined>;
   projectId: string;
 }
 
@@ -48,6 +50,7 @@ export function resolveSpotlightClientConfig(
   return {
     serverUrl: normalizeServerUrl(partial.serverUrl ?? "/spotlight-api"),
     apiKey: partial.apiKey?.trim() || undefined,
+    getAuthToken: partial.getAuthToken,
     projectId: partial.projectId.trim(),
   };
 }
@@ -59,6 +62,22 @@ export function buildJsonHeaders(config: SpotlightClientConfig): Record<string, 
   const apiKey = config.apiKey?.trim();
   if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;
+  }
+  return headers;
+}
+
+export async function resolveJsonHeaders(
+  config: SpotlightClientConfig,
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  const dynamicToken = config.getAuthToken
+    ? (await config.getAuthToken())?.trim()
+    : undefined;
+  const token = dynamicToken || config.apiKey?.trim();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
   }
   return headers;
 }
@@ -79,10 +98,11 @@ export function createSpotlightHttp(config: SpotlightClientConfig) {
     config: normalized,
     getBase: () => base,
     jsonHeaders: () => buildJsonHeaders(normalized),
+    resolveHeaders: () => resolveJsonHeaders(normalized),
     appendProjectQuery: (path: string) => appendProjectQuery(normalized, path),
     async getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
       const res = await fetch(`${base}${path}`, {
-        headers: buildJsonHeaders(normalized),
+        headers: await resolveJsonHeaders(normalized),
         signal,
       });
       const text = await res.text().catch(() => "");
@@ -98,7 +118,7 @@ export function createSpotlightHttp(config: SpotlightClientConfig) {
     ): Promise<T> {
       const res = await fetch(`${base}${path}`, {
         method: "POST",
-        headers: buildJsonHeaders(normalized),
+        headers: await resolveJsonHeaders(normalized),
         body: JSON.stringify(body ?? {}),
         signal,
       });
