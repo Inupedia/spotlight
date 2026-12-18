@@ -25,6 +25,7 @@ export interface SpotlightWaitForReadyOptions {
 
 export interface SpotlightWaitForReadyResult {
   ready: boolean;
+  status: "ready" | "not_ready";
   timedOut: string[];
 }
 
@@ -45,11 +46,18 @@ export interface SpotlightScope {
   readonly dynamicSkills: Map<string, SpotlightSkill>;
   readonly contextSlices: Map<string, () => unknown>;
   readonly readyBarriers: Map<string, SpotlightReadyBarrier>;
+  /** Tool-name -> required barrier label(s) that must be ready for the tool to be exposed/invoked. */
+  readonly toolBarrierRequirements: Map<string, string[]>;
+  lastReadiness: SpotlightWaitForReadyResult;
   /** Arbitrary per-app runtime attachments (populated by `SpotlightVue.install`). */
   runtime: Record<string, unknown>;
   onToolsChanged(listener: () => void): () => void;
   notifyToolsChanged(): void;
-  registerTools(tools: readonly ClientTool<any, any>[]): () => void;
+  registerTools(
+    tools: readonly ClientTool<any, any>[],
+    options?: { requiresReady?: string | string[] },
+  ): () => void;
+  isBarrierReadySync(labelOrId: string): boolean;
   registerSkills(skills: readonly SpotlightSkill[]): () => void;
   registerContextSlice(key: string, getter: () => unknown): () => void;
   registerReadyBarrier(barrier: Omit<SpotlightReadyBarrier, "id"> & { id?: string }): () => void;
@@ -138,6 +146,7 @@ export function createSpotlightScope(
   const dynamicSkills = new Map<string, SpotlightSkill>();
   const contextSlices = new Map<string, () => unknown>();
   const readyBarriers = new Map<string, SpotlightReadyBarrier>();
+  const toolBarrierRequirements = new Map<string, string[]>();
   const toolMutationListeners = new Set<() => void>();
 
   const notifyToolsChanged = () => {
@@ -153,6 +162,8 @@ export function createSpotlightScope(
     dynamicSkills,
     contextSlices,
     readyBarriers,
+    toolBarrierRequirements,
+    lastReadiness: { ready: true, status: "ready", timedOut: [] },
     runtime: {},
     onToolsChanged(listener) {
       toolMutationListeners.add(listener);
@@ -169,12 +180,23 @@ export function createSpotlightScope(
       };
     },
     notifyToolsChanged,
-    registerTools(tools) {
+    registerTools(tools, regOptions) {
       const registeredNames: string[] = [];
+      const reqList = regOptions?.requiresReady
+        ? (Array.isArray(regOptions.requiresReady)
+            ? regOptions.requiresReady
+            : [regOptions.requiresReady]
+          )
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
       for (const tool of tools) {
         const desc = getClientToolDescriptor(tool);
         dynamicTools.set(desc.name, tool);
         registeredNames.push(desc.name);
+        if (reqList.length > 0) {
+          toolBarrierRequirements.set(desc.name, reqList);
+        }
       }
       if (registeredNames.length > 0) {
         notifyToolsChanged();
@@ -185,6 +207,7 @@ export function createSpotlightScope(
           const current = dynamicTools.get(name);
           if (current && tools.includes(current)) {
             dynamicTools.delete(name);
+            toolBarrierRequirements.delete(name);
             mutated = true;
           }
         }
@@ -192,6 +215,25 @@ export function createSpotlightScope(
           notifyToolsChanged();
         }
       };
+    },
+    isBarrierReadySync(labelOrId) {
+      const target = labelOrId.trim();
+      if (!target) return true;
+      for (const barrier of readyBarriers.values()) {
+        if (barrier.label === target || barrier.id === target) {
+          try {
+            const out = barrier.check();
+            if (out instanceof Promise) {
+              return !scope.lastReadiness.timedOut.includes(target);
+            }
+            return Boolean(out);
+          } catch {
+            return false;
+          }
+        }
+      }
+      // If no barrier with that label is currently mounted, check timedOut snapshot
+      return !scope.lastReadiness.timedOut.includes(target);
     },
     registerSkills(skills) {
       const names: string[] = [];
@@ -236,7 +278,13 @@ export function createSpotlightScope(
 
       await nextTick();
       if (readyBarriers.size === 0 || signal?.aborted) {
-        return { ready: !signal?.aborted, timedOut: [] };
+        const res: SpotlightWaitForReadyResult = {
+          ready: !signal?.aborted,
+          status: !signal?.aborted ? "ready" : "not_ready",
+          timedOut: [],
+        };
+        scope.lastReadiness = res;
+        return res;
       }
 
       const snapshot = [...readyBarriers.values()];
@@ -254,10 +302,13 @@ export function createSpotlightScope(
 
       await nextTick();
       const timedOut = outcomes.filter((o) => !o.ok).map((o) => o.label);
-      return {
+      const res: SpotlightWaitForReadyResult = {
         ready: timedOut.length === 0,
+        status: timedOut.length === 0 ? "ready" : "not_ready",
         timedOut,
       };
+      scope.lastReadiness = res;
+      return res;
     },
     composeEffectiveUiContext(baseGetter) {
       const base = baseGetter?.() ?? {};
@@ -291,6 +342,13 @@ export function createSpotlightScope(
           // Ignore transient errors from unmounting component getters.
         }
       }
+      if (!scope.lastReadiness.ready && scope.lastReadiness.timedOut.length > 0) {
+        merged._readiness = {
+          status: "not_ready",
+          ready: false,
+          timedOut: [...scope.lastReadiness.timedOut],
+        };
+      }
       return merged as AgentUiContext;
     },
     collectAllActiveTools(configuredTools) {
@@ -318,6 +376,13 @@ export function createSpotlightScope(
       const descriptors: FrontendToolDescriptorV1[] = [];
       for (const tool of tools) {
         const desc = getClientToolDescriptor(tool);
+        const requiredBarriers = toolBarrierRequirements.get(desc.name);
+        if (
+          requiredBarriers &&
+          requiredBarriers.some((label) => !scope.isBarrierReadySync(label))
+        ) {
+          continue;
+        }
         const meta = (
           tool as unknown as {
             [key: symbol]: { when?: (ctx: Record<string, unknown>) => boolean };
@@ -334,6 +399,8 @@ export function createSpotlightScope(
       dynamicSkills.clear();
       contextSlices.clear();
       readyBarriers.clear();
+      toolBarrierRequirements.clear();
+      scope.lastReadiness = { ready: true, status: "ready", timedOut: [] };
       toolMutationListeners.clear();
       scope.runtime = {};
     },

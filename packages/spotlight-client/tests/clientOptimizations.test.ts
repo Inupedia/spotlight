@@ -241,6 +241,17 @@ export interface SwitchArgs { tab: MainTab; level?: 1 | 2 | 3; }`,
           { status: 200, headers: { "Content-Type": "text/event-stream" } },
         );
       }
+      if (String(url).includes("/approvals")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            status: "approved",
+            correlationId: "corr-1",
+            inputDigest: "digest-1",
+          }),
+          { status: 200 },
+        );
+      }
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     });
     vi.stubGlobal("fetch", fetchMock);

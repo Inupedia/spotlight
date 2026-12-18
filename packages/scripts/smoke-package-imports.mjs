@@ -76,6 +76,8 @@ const imports = [
     id: "@inupedia/spotlight/node",
     assert(mod) {
       assertExport(mod, "scanProjectCapabilities", this.id);
+      assertExport(mod, "generateProjectBindings", this.id);
+      assertExport(mod, "verifyProjectIntegration", this.id);
       assertExport(mod, "generateIntegrationCostReport", this.id);
       assertExport(mod, "formatIntegrationCostReportMarkdown", this.id);
     },

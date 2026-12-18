@@ -37,7 +37,10 @@ import {
   assertRegisterableClientTools,
   UnsupportedToolTierError,
 } from "./safety.js";
-import { UntrustedDynamicToolError } from "./trustedTools.js";
+import {
+  resolveTrustedActiveTools,
+  UntrustedDynamicToolError,
+} from "./trustedTools.js";
 import {
   SpotlightAudioError,
   synthesizeSpotlightSpeech,
@@ -756,20 +759,48 @@ export async function buildServer(options: BuildServerOptions) {
           },
         });
       }
+      const pinnedManifest = options.runManager.getTrustedToolManifest?.();
+      if (pinnedManifest && options.runManager.isTrustedManifestEnforced?.()) {
+        const pinnedMap = new Map(
+          pinnedManifest.tools.map((tool) => [tool.name, tool] as const),
+        );
+        try {
+          resolveTrustedActiveTools({
+            trustedTools: pinnedMap,
+            activeTools: body.toolManifest.tools ?? [],
+            enforceTrustedManifest: true,
+          });
+        } catch (err) {
+          if (err instanceof UntrustedDynamicToolError) {
+            return reply.status(403).send({
+              error: {
+                code: err.code,
+                message: err.message,
+              },
+            });
+          }
+          throw err;
+        }
+      }
+      const authoritativeManifest = pinnedManifest ?? body.toolManifest;
       const stored = durableState.createCapability({
         projectId: options.projectId,
-        manifest: body.toolManifest,
+        manifest: authoritativeManifest,
         registrations: body.skills ?? [],
         skills: body.skillDefinitions ?? [],
         ttlMs: options.capabilitySessionTtlMs,
       });
-      return initializeResponse(body, options, {
-        id: stored.id,
-        projectId: stored.projectId,
-        manifestDigest: stored.manifestDigest,
-        createdAt: stored.createdAt,
-        expiresAt: stored.expiresAt,
-      });
+      return initializeResponse(
+        { ...body, toolManifest: authoritativeManifest },
+        options,
+        {
+          id: stored.id,
+          projectId: stored.projectId,
+          manifestDigest: stored.manifestDigest,
+          createdAt: stored.createdAt,
+          expiresAt: stored.expiresAt,
+        },
+      );
     },
   );
 

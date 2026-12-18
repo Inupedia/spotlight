@@ -839,7 +839,7 @@ function shouldInclude(id: string, include: string | RegExp): boolean {
   const clean = id.split("?", 1)[0]!;
   if ((!/\.[cm]?[jt]sx?$/.test(clean) && !clean.endsWith(".vue")) || clean.includes("node_modules"))
     return false;
-  if (/(?:^|\/)spotlight\.config\.[cm]?[jt]s$/u.test(clean)) {
+  if (/(?:^|\/)spotlight\.(?:config|generated)\.[cm]?[jt]s$/u.test(clean)) {
     return true;
   }
   return typeof include === "string"
@@ -2094,7 +2094,17 @@ export function transformSpotlightClientTools(
 }
 
 function scanSpotlightAnnotatedModules(rootDir: string): string[] {
-  const found: string[] = [];
+  const generatedRoots: string[] = [];
+  const manualRoots: string[] = [];
+  for (const genFile of [
+    "spotlight.generated.ts",
+    "spotlight.generated.mts",
+    "spotlight.generated.js",
+    "spotlight.generated.mjs",
+  ]) {
+    const candidate = join(rootDir, genFile);
+    if (existsSync(candidate)) generatedRoots.push(candidate);
+  }
   for (const rootConfig of [
     "spotlight.config.ts",
     "spotlight.config.mts",
@@ -2103,11 +2113,14 @@ function scanSpotlightAnnotatedModules(rootDir: string): string[] {
   ]) {
     const candidate = join(rootDir, rootConfig);
     if (existsSync(candidate)) {
-      found.push(candidate);
+      manualRoots.push(candidate);
     }
   }
+  const srcFound: string[] = [];
   const srcDir = join(rootDir, "src");
-  if (!existsSync(srcDir)) return found.sort();
+  if (!existsSync(srcDir)) {
+    return [...generatedRoots, ...manualRoots];
+  }
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
@@ -2122,7 +2135,7 @@ function scanSpotlightAnnotatedModules(rootDir: string): string[] {
             content.includes("spotlightExpose(") ||
             content.includes("defineSpotlightBindings(")
           ) {
-            found.push(full);
+            srcFound.push(full);
           }
         } catch {
           // ignore unreadable file
@@ -2131,7 +2144,10 @@ function scanSpotlightAnnotatedModules(rootDir: string): string[] {
     }
   };
   walk(srcDir);
-  return Array.from(new Set(found)).sort();
+  // Generated bindings load first; manual src modules & root spotlight.config.* load after so overrides win!
+  return Array.from(
+    new Set([...generatedRoots, ...srcFound.sort(), ...manualRoots]),
+  );
 }
 
 const VIRTUAL_MANIFEST_ID = "virtual:spotlight-manifest";

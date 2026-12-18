@@ -11,6 +11,8 @@
   ·
   <a href="./docs/server-deployment.md">Server Deployment</a>
   ·
+  <a href="./docs/real-project-validation.md">Real-Project Validation</a>
+  ·
   <a href="./packages/README.md">Packages</a>
 </p>
 

@@ -1100,14 +1100,24 @@ export async function runRemoteSpotlightPipeline(
     afterToolExecuted: async ({ signal: runSig }) => {
       await nextTick();
       const currentConfig = getSpotlightConfig(scope);
-      await scope.waitForReady({
+      const readiness = await scope.waitForReady({
         timeoutMs: currentConfig.pageReadyTimeoutMs ?? 5_000,
         signal: runSig,
       });
-      const nextUiContext = composeEffectiveUiContext(
+      const rawUiContext = composeEffectiveUiContext(
         currentConfig.getUiContext,
         scope,
       );
+      const nextUiContext = !readiness.ready
+        ? ({
+            ...(rawUiContext ?? {}),
+            _readiness: {
+              status: "not_ready",
+              ready: false,
+              timedOut: readiness.timedOut,
+            },
+          } as typeof rawUiContext)
+        : rawUiContext;
       const nextActiveTools = collectActiveToolDescriptors(
         resolveConfiguredStaticTools(currentConfig),
         (nextUiContext ?? {}) as Record<string, unknown>,

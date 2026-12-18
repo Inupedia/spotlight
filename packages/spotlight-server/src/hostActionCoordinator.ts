@@ -225,7 +225,14 @@ export class HostActionCoordinator {
     if (!entry) {
       return { ok: false, code: "CLIENT_TOOL_CALL_NOT_FOUND" };
     }
-    if (request.inputDigest && request.inputDigest !== entry.inputDigest) {
+    if (request.approved) {
+      if (!request.inputDigest || request.inputDigest !== entry.inputDigest) {
+        return { ok: false, code: "APPROVAL_INPUT_DIGEST_MISMATCH" };
+      }
+    } else if (
+      request.inputDigest !== undefined &&
+      request.inputDigest !== entry.inputDigest
+    ) {
       return { ok: false, code: "APPROVAL_INPUT_DIGEST_MISMATCH" };
     }
     this.hooks.durableState?.decideToolApproval({

@@ -224,6 +224,18 @@ export async function executeSpotlightTurnStream(
             }
           }
 
+          if (!clientRequest.inputDigest) {
+            const err = new Error(
+              "Missing inputDigest on approval-gated tool call; refusing to execute client tool.",
+            );
+            await options.onApprovalError?.({
+              turnId,
+              item: event.item,
+              error: err,
+            });
+            throw err;
+          }
+
           let ack: SpotlightToolApprovalResponse;
           try {
             ack = await options.submitToolApproval(
@@ -260,20 +272,12 @@ export async function executeSpotlightTurnStream(
             continue;
           }
 
-          const digestMismatch = Boolean(
-            clientRequest.inputDigest &&
-              ack.inputDigest &&
-              ack.inputDigest !== clientRequest.inputDigest,
-          );
-          if (
-            !ack?.ok ||
-            (ack.status !== undefined && ack.status !== "approved") ||
-            digestMismatch
-          ) {
+          const digestMismatch = ack.inputDigest !== clientRequest.inputDigest;
+          if (ack?.ok !== true || ack.status !== "approved" || digestMismatch) {
             const err = new Error(
               digestMismatch
                 ? "Approval input digest mismatch; refusing to execute client tool."
-                : "Server did not confirm tool approval; refusing to execute client tool.",
+                : "Server did not return a complete approved receipt; refusing to execute client tool.",
             );
             await options.onApprovalError?.({
               turnId,

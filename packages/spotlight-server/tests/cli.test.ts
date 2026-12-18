@@ -1,5 +1,12 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseCorsOrigin, resolveModelConfigs } from "../src/cli.js";
+import {
+  parseCorsOrigin,
+  resolveModelConfigs,
+  resolveServerSecurityConfig,
+} from "../src/cli.js";
 
 describe("resolveModelConfigs", () => {
   it("uses SiliconFlow by default", () => {
@@ -50,5 +57,43 @@ describe("resolveModelConfigs", () => {
       parseCorsOrigin("http://localhost:3000, http://localhost:5173"),
     ).toEqual(["http://localhost:3000", "http://localhost:5173"]);
     expect(parseCorsOrigin("*")).toBe("*");
+  });
+
+  it("P0-1 & P0-3: defaults enforceServerApprovals=true in CLI when env is unset and loads server-pinned trusted manifest", async () => {
+    // Unset env (standard Docker startup) MUST default to enforceServerApprovals: true
+    const defaults = await resolveServerSecurityConfig({});
+    expect(defaults.enforceServerApprovals).toBe(true);
+    expect(defaults.enforceTrustedManifest).toBe(false);
+
+    // Explicit opt-out works only when SPOTLIGHT_ENFORCE_SERVER_APPROVALS="false"
+    const optedOut = await resolveServerSecurityConfig({
+      SPOTLIGHT_ENFORCE_SERVER_APPROVALS: "false",
+    });
+    expect(optedOut.enforceServerApprovals).toBe(false);
+
+    // Server-pinned manifest file automatically enables enforceTrustedManifest=true
+    const dir = mkdtempSync(join(tmpdir(), "spotlight-cli-manifest-"));
+    try {
+      const manifestPath = join(dir, "spotlight-client-manifest.json");
+      writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          protocolVersion: "spotlight.capabilities/1",
+          projectId: "demo",
+          frontendBuildId: "sha-1",
+          manifestDigest: "d-1",
+          tools: [],
+        }),
+        "utf8",
+      );
+      const pinned = await resolveServerSecurityConfig({
+        SPOTLIGHT_TRUSTED_MANIFEST_PATH: manifestPath,
+      });
+      expect(pinned.enforceServerApprovals).toBe(true);
+      expect(pinned.enforceTrustedManifest).toBe(true);
+      expect(pinned.trustedToolManifest?.projectId).toBe("demo");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -81,7 +81,7 @@ export function resolveTrustedActiveTools(
       continue;
     }
 
-    if (enforceTrustedManifest && trustedTools.size > 0) {
+    if (enforceTrustedManifest) {
       untrustedNames.push(incoming.name);
       continue;
     }

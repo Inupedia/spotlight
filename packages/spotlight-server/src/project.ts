@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse } from "yaml";
+import type { FrontendToolManifestV1 } from "@inupedia/spotlight-protocol";
 import type { ProjectPack, SpotlightServerTool } from "./contracts.js";
 import {
   createDefaultProviderRegistry,
@@ -28,6 +29,7 @@ interface ProjectConfigFile {
   systemPrompt?: string;
   systemPromptFile?: string;
   uiPromptsFile?: string;
+  trustedManifestFile?: string;
   videoChannelsFile?: string;
   videoStreamsFile?: string;
   providers?: {
@@ -119,7 +121,12 @@ export async function loadProjectPack(
     ? await readFile(localPath(configPath, config.systemPromptFile), "utf8")
     : config.systemPrompt;
   const uiPrompts = (await readJson(configPath, config.uiPromptsFile)) as
-    Record<string, unknown> | undefined;
+    | Record<string, unknown>
+    | undefined;
+  const trustedToolManifest = (await readJson(
+    configPath,
+    config.trustedManifestFile,
+  )) as FrontendToolManifestV1 | undefined;
   const rawChannels = (await readJson(configPath, config.videoChannelsFile)) as
     | {
         videoChannels?: Array<{
@@ -166,6 +173,7 @@ export async function loadProjectPack(
     systemPrompt: systemPrompt ?? extension.systemPrompt,
     serverTools: extension.serverTools ?? [],
     uiPrompts: uiPrompts ?? extension.uiPrompts,
+    trustedToolManifest: trustedToolManifest ?? extension.trustedToolManifest,
     videoChannels,
     videoStreams: videoStreams ?? extension.videoStreams,
     registerRoutes: imported?.registerRoutes ?? extension.registerRoutes,

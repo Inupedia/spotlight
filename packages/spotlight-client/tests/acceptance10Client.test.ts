@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +16,9 @@ import { transformSpotlightClientTools } from "../src/vite/spotlightClientTools.
 import {
   formatIntegrationCostReportMarkdown,
   generateIntegrationCostReport,
+  generateProjectBindings,
   scanProjectCapabilities,
+  verifyProjectIntegration,
 } from "../src/node/index.js";
 
 function createSseResponse(events: unknown[]): Response {
@@ -263,6 +266,40 @@ describe("Spotlight 1.0 Client Acceptance Suite (#1, #2, #3, #11, #12)", () => {
     await expect(
       client.run("删除 proj-alpha", { threadId: "thread-1" }),
     ).rejects.toThrow(/digest|approval/i);
+    expect(executed).toBe(0);
+  });
+
+  it("P0-2: fails closed (0 executions) when POST /approvals returns bare { ok: true } without status='approved' & matching inputDigest", async () => {
+    let executed = 0;
+    const tool = makeMutateTool(() => {
+      executed += 1;
+    });
+    const args = { projectId: "proj-alpha" };
+    const [initRes, threadRes, turnRes] = mockInitializeAndThreadResponses();
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(initRes)
+      .mockResolvedValueOnce(threadRes)
+      .mockResolvedValueOnce(turnRes)
+      .mockResolvedValueOnce(
+        createSseResponse(makeAwaitingHostTurnEvents(args)),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = createSpotlightAppClient({
+      serverUrl: "http://spotlight.test",
+      projectId: "demo",
+      tools: [tool],
+      approveTool: async () => ({ approved: true }),
+    });
+
+    await expect(
+      client.run("删除 proj-alpha", { threadId: "thread-1" }),
+    ).rejects.toThrow(/receipt|digest|approval/i);
     expect(executed).toBe(0);
   });
 
@@ -514,6 +551,151 @@ createApp({}).use(createSpotlight({ projectId: "demo", serverUrl: "/api", adapte
 
     const markdown = formatIntegrationCostReportMarkdown(report);
     expect(markdown).toContain("11-Point Integration Cost Scorecard");
-    expect(markdown).toContain("Zero business file invasion");
+    expect(markdown).toContain("Zero AST SDK references");
+  });
+
+  it("P1-2 & P1-3: auto-generates safe L2 bindings (blocking auth/GATED) and proves Git-baseline diff catches hidden business file refactors", () => {
+    const dir = mkdtempSync(join(tmpdir(), "spotlight-git-baseline-"));
+    tempDirs.push(dir);
+    mkdirSync(join(dir, "src", "api"), { recursive: true });
+    mkdirSync(join(dir, "src", "stores"), { recursive: true });
+    mkdirSync(join(dir, "src", "views"), { recursive: true });
+
+    writeFileSync(
+      join(dir, "src", "api", "orders.ts"),
+      `/** 查询订单列表 */
+export async function listOrders(keyword: string, page = 1) {
+  return { keyword, page };
+}
+/** 删除订单 */
+export async function deleteOrder(orderId: string) {
+  return { deleted: orderId };
+}
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(dir, "src", "api", "auth.ts"),
+      `export async function getAuthToken() { return "secret"; }\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(dir, "src", "stores", "orderStore.ts"),
+      `import { defineStore } from "pinia";
+export const useOrderStore = defineStore("orders", () => {
+  function filterByStatus(status: string) {
+    return status;
+  }
+  function archiveClosedOrders(ids: string[]) {
+    return ids;
+  }
+  return { filterByStatus, archiveClosedOrders };
+});
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(dir, "src", "views", "OrderList.vue"),
+      `<template><div><el-table :data="[]" /></div></template>\n<script setup lang="ts">\nconst title = "订单管理";\nvoid title;\n</script>\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(dir, "src", "main.ts"),
+      `import { createApp } from "vue";\ncreateApp({}).mount("#app");\n`,
+      "utf8",
+    );
+
+    // Initialize real Git baseline BEFORE Spotlight integration
+    execFileSync("git", ["init"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "ci@inupedia.test"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["config", "user.name", "Spotlight CI"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["add", "-A"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "baseline"], {
+      cwd: dir,
+      stdio: "ignore",
+    });
+
+    // 1. Run `spotlight generate` + 1-line main.ts bootstrap -> 0 business files touched!
+    const gen = generateProjectBindings({
+      projectRoot: dir,
+      overrides: {
+        listOrders: { description: "按关键词分页查询订单列表" },
+      },
+    });
+    expect(gen.generatedTools).toEqual(
+      expect.arrayContaining(["listOrders", "order_filterByStatus"]),
+    );
+    // Sensitive auth & GATED mutations are strictly excluded/blocked!
+    expect(gen.generatedTools).not.toContain("getAuthToken");
+    expect(gen.generatedTools).not.toContain("deleteOrder");
+    expect(gen.generatedTools).not.toContain("order_archiveClosedOrders");
+    expect(gen.skippedExcluded).toContain("getAuthToken");
+    expect(gen.blockedGated.length).toBeGreaterThanOrEqual(2);
+
+    writeFileSync(join(dir, "spotlight.generated.ts"), gen.code, "utf8");
+    // Verify Vite compiler infers cross-file schema on auto-generated spotlight.generated.ts!
+    const emittedFromGen: FrontendToolDescriptorV1[] = [];
+    const transformedGen = transformSpotlightClientTools(
+      gen.code,
+      join(dir, "spotlight.generated.ts"),
+      (d) => emittedFromGen.push(d),
+    );
+    expect(transformedGen).not.toBeNull();
+    expect(
+      emittedFromGen.find((t) => t.name === "listOrders")?.inputSchema,
+    ).toMatchObject({
+      required: ["keyword"],
+      properties: {
+        keyword: { type: "string" },
+        page: { type: "number" },
+      },
+    });
+
+    writeFileSync(
+      join(dir, "src", "main.ts"),
+      `import { createApp } from "vue";\nimport { createSpotlight, elementPlusAdapter } from "@inupedia/spotlight";\ncreateApp({}).use(createSpotlight({ projectId: "orders", serverUrl: "/api", adapters: [elementPlusAdapter()] })).mount("#app");\n`,
+      "utf8",
+    );
+
+    const cleanVerify = verifyProjectIntegration({
+      projectRoot: dir,
+      gitBase: "HEAD",
+      maxModifiedBusinessFiles: 0,
+    });
+    expect(cleanVerify.ok).toBe(true);
+    expect(cleanVerify.report.gitDiff).toMatchObject({
+      baseRef: "HEAD",
+      modifiedBusinessFilesCount: 0,
+      businessLinesAdded: 0,
+    });
+    expect(cleanVerify.report.metrics.generatedBindingFilesCount).toBe(1);
+
+    // 2. Now refactor a business Vue file WITHOUT importing @inupedia/spotlight -> Git diff MUST catch it!
+    writeFileSync(
+      join(dir, "src", "views", "OrderList.vue"),
+      `<template><div><el-table :data="rows" /></div></template>\n<script setup lang="ts">\nconst rows = [{ id: 1 }, { id: 2 }];\nexport function extractedHelper() { return rows.length; }\n</script>\n`,
+      "utf8",
+    );
+
+    const refactoredVerify = verifyProjectIntegration({
+      projectRoot: dir,
+      gitBase: "HEAD",
+      maxModifiedBusinessFiles: 0,
+    });
+    expect(refactoredVerify.ok).toBe(false);
+    expect(refactoredVerify.report.metrics.sdkReferencedBusinessFilesCount).toBe(0);
+    expect(refactoredVerify.report.metrics.modifiedBusinessFilesCount).toBe(1);
+    expect(refactoredVerify.report.gitDiff?.modifiedBusinessFiles).toEqual([
+      "src/views/OrderList.vue",
+    ]);
+    expect(
+      refactoredVerify.report.gitDiff?.businessLinesAdded,
+    ).toBeGreaterThan(0);
   });
 });

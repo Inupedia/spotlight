@@ -9,6 +9,9 @@ import {
   type Ref,
 } from "vue";
 import {
+  CLIENT_TOOL_META,
+  defineTool,
+  getClientToolDescriptor,
   normalizeActionEntries,
   type ClientTool,
   type SpotlightActionEntry,
@@ -26,6 +29,13 @@ export interface UseSpotlightOptions {
    * or `() => sceneStore.level === 3`).
    */
   enabled?: boolean | Ref<boolean> | (() => boolean);
+  /**
+   * Optional `useSpotlightReady` barrier label(s) this tool group depends on.
+   * While a required barrier is unready/timed-out, these tools are withheld from `activeTools`
+   * (and return `{ status: "not_ready", timedOut }` if invoked directly) while other ready
+   * tools continue working normally.
+   */
+  requiresReady?: string | string[];
   /** Optional explicit SpotlightScope override for multi-instance hosts. */
   scope?: SpotlightScope;
 }
@@ -52,9 +62,56 @@ export function useSpotlight(
   actions: Record<string, SpotlightActionEntry> | readonly ClientTool<any, any>[],
   options: UseSpotlightOptions = {},
 ): () => void {
-  const tools = normalizeActionEntries(actions);
+  const rawTools = normalizeActionEntries(actions);
   const instance = getCurrentInstance();
   const scope = resolveCurrentSpotlightScope(options.scope);
+  const requiredBarriers = options.requiresReady
+    ? (Array.isArray(options.requiresReady)
+        ? options.requiresReady
+        : [options.requiresReady]
+      )
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+
+  const tools =
+    requiredBarriers.length > 0
+      ? rawTools.map((tool) => {
+          const meta = tool[CLIENT_TOOL_META];
+          const desc = getClientToolDescriptor(tool);
+          return defineTool({
+            name: desc.name,
+            description: desc.description,
+            schema: {
+              input: desc.inputSchema,
+              ...(desc.outputSchema ? { output: desc.outputSchema } : {}),
+            },
+            tier: desc.tier,
+            sideEffect: desc.sideEffect,
+            replayPolicy: desc.replayPolicy,
+            riskLevel: desc.riskLevel,
+            requiresConfirmation: desc.requiresConfirmation,
+            namespace: desc.namespace,
+            deferLoading: desc.deferLoading,
+            ensure: meta.ensure,
+            when: meta.when,
+            handler: async (input, ctx) => {
+              const unready = requiredBarriers.filter(
+                (label) => !scope.isBarrierReadySync(label),
+              );
+              if (unready.length > 0) {
+                return {
+                  ok: false,
+                  status: "not_ready" as const,
+                  timedOut: unready,
+                  error: `依赖页面资源尚未就绪：${unready.join(", ")}`,
+                };
+              }
+              return tool(input, ctx);
+            },
+          });
+        })
+      : rawTools;
 
   let unregister: (() => void) | null = null;
   let componentActive = !instance;
@@ -62,7 +119,9 @@ export function useSpotlight(
   const syncRegistration = () => {
     const shouldMount = componentActive && readEnabled(options.enabled);
     if (shouldMount && !unregister) {
-      unregister = registerDynamicTools(tools, scope);
+      unregister = scope.registerTools(tools, {
+        requiresReady: options.requiresReady,
+      });
     } else if (!shouldMount && unregister) {
       unregister();
       unregister = null;

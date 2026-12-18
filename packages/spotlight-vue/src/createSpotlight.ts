@@ -289,11 +289,15 @@ function installDynamicRouterIntegration(
         const matched = liveCatalog.find((r) => r.path === targetPath);
         return {
           ok: true,
+          status: readiness.status,
           path: router.currentRoute?.value?.path ?? targetPath,
           ...(matched?.title ? { title: matched.title } : {}),
           pageReady: readiness.ready,
           ...(readiness.timedOut.length > 0
-            ? { pendingBarriers: readiness.timedOut }
+            ? {
+                timedOut: readiness.timedOut,
+                pendingBarriers: readiness.timedOut,
+              }
             : {}),
         };
       },

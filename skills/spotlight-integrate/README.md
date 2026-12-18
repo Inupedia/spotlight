@@ -16,17 +16,21 @@ Start with [architecture.md](architecture.md) and [standard.md](standard.md).
 | **GATED** | Explicit `confirm: true` on approved write bindings                        | **0**                 | Built-in interactive approval card + fail-closed client/server digest verification     |
 | **L3**  | `useSpotlightReady()` + domain GIS/BIM/3D scene bindings                     | Minimal (1 hook)      | Async Cesium/Three.js/BIM layer readiness barrier + post-render `uiContext` feedback   |
 
-## Built-in CLI Scanner & 11-Metric Cost Report
+## Built-in CLI Scanner, Auto-Generator, Verifier & Git-Diff Cost Report
 
-Before writing a single line of integration code, scan the host repository:
+Before writing integration code, scan and auto-generate safe `L2` bindings:
 
 ```bash
 npx spotlight scan
-npx spotlight report --out .spotlight-integrate/INTEGRATION_REPORT.md
+npx spotlight generate --out spotlight.generated.ts
+npx spotlight verify --base <pre-integration-commit> --zero-business-diff
+npx spotlight report --base <pre-integration-commit> --out .spotlight-integrate/INTEGRATION_REPORT.md
 ```
 
 - `spotlight scan` statically discovers L0 Vue Router routes (including `import.meta.glob`), L1 Element Plus views, L2 read/query store & service candidates, GATED mutating candidates & danger buttons, and L3 GIS/3D modules.
-- `spotlight report` outputs the 11-point **Integration Cost & Capability Audit Scorecard** (modified business files count, config LOC, manual wrappers, manual skills, manifest tier breakdown, unconfirmed mutate audit, L0–L3 coverage, and gzipped Spotlight bundle size).
+- `spotlight generate` automatically generates `spotlight.generated.ts` for safe L2 Service/Pinia read & UI actions (blocking `GATED` mutations and `auth`/`payment`/`internal` modules by default); developers only maintain exceptions and `confirm: true` promotions in `spotlight.config.ts`.
+- `spotlight verify` enforces zero unconfirmed `mutate` tools and optional `--zero-business-diff` against a Git baseline.
+- `spotlight report --base <sha>` outputs the 11-point **Integration Cost & Capability Audit Scorecard** backed by authoritative Git Diff line/file stats alongside AST and bundle metrics.
 
 ## Minimal 1.0 Host Layout
 

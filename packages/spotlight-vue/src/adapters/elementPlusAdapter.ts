@@ -22,8 +22,10 @@ export interface ElementPlusAdapterOptions {
    * `el-table` read inspection, filter inputs) works out of the box with zero business edits.
    */
   allowActions?: ElementPlusAuthorizedAction[];
-  /** Optional root CSS selector scoping inspection (defaults to `document.body`). */
+  /** Optional root CSS selector scoping inspection (defaults to the current Vue app's mounted root container). */
   rootSelector?: string;
+  /** Internal/standalone fallback root container when `rootSelector` is not provided. */
+  rootElement?: ParentNode | null | (() => ParentNode | null);
 }
 
 const GATED_BUTTON_PATTERN =
@@ -48,12 +50,42 @@ function isElementVisible(el: Element): boolean {
   return true;
 }
 
-function resolveRoot(rootSelector?: string): ParentNode | null {
+function resolveRoot(
+  rootSelector?: string,
+  rootElement?: ParentNode | null | (() => ParentNode | null),
+): ParentNode | null {
   if (typeof document === "undefined") return null;
   if (rootSelector) {
     return document.querySelector(rootSelector);
   }
+  const explicitRoot =
+    typeof rootElement === "function" ? rootElement() : rootElement;
+  if (explicitRoot) {
+    return explicitRoot;
+  }
   return document.body;
+}
+
+function describeElementContext(el: Element, boundary?: ParentNode | null): string {
+  let cur: Element | null = el.parentElement;
+  while (cur && cur !== boundary && cur !== document.body) {
+    const dialogTitle = cleanText(
+      cur.querySelector(
+        ":scope > .el-dialog__header .el-dialog__title, :scope > .el-drawer__header .el-drawer__title, :scope > .el-card__header",
+      )?.textContent,
+    );
+    if (dialogTitle) return dialogTitle.slice(0, 60);
+    const aria = cleanText(cur.getAttribute("aria-label"));
+    if (aria) return aria.slice(0, 60);
+    const heading = cleanText(
+      cur.querySelector(":scope > h1, :scope > h2, :scope > h3, :scope > h4")
+        ?.textContent,
+    );
+    if (heading) return heading.slice(0, 60);
+    if (cur.id) return `#${cur.id}`;
+    cur = cur.parentElement;
+  }
+  return "默认区域";
 }
 
 function cleanText(raw: string | null | undefined): string {
@@ -92,7 +124,7 @@ export function inspectElementPlusDom(
     authorized: string[];
   };
 } {
-  const root = resolveRoot(options.rootSelector);
+  const root = resolveRoot(options.rootSelector, options.rootElement);
   if (!root) {
     return {
       tabs: [],
@@ -235,9 +267,18 @@ export function elementPlusAdapter(
 ): SpotlightRuntimeAdapter {
   return {
     name: "element-plus",
-    setup({ scope }) {
+    setup({ app, scope }) {
+      const appRootGetter = (): ParentNode | null =>
+        (app as unknown as { _container?: Element | null })?._container ?? null;
+      const scopedOptions: ElementPlusAdapterOptions = {
+        ...options,
+        rootElement: options.rootElement ?? appRootGetter,
+      };
+      const getScopedRoot = () =>
+        resolveRoot(scopedOptions.rootSelector, scopedOptions.rootElement);
+
       const disposeContext = scope.registerContextSlice("elementPlus", () => {
-        const snap = inspectElementPlusDom(options);
+        const snap = inspectElementPlusDom(scopedOptions);
         if (
           snap.tabs.length === 0 &&
           snap.dialogs.length === 0 &&
@@ -272,11 +313,11 @@ export function elementPlusAdapter(
               additionalProperties: false,
             },
           },
-          handler: () => inspectElementPlusDom(options),
+          handler: () => inspectElementPlusDom(scopedOptions),
         }),
         defineTool({
           name: "ep_switch_tab",
-          description: "按标签页名称切换当前页面的 Element Plus 标签页（el-tabs）。",
+          description: "按标签页名称切换当前页面的 Element Plus 标签页（el-tabs）。存在同名标签页时可传入 index 消歧。",
           tier: "navigate",
           sideEffect: "ui",
           replayPolicy: "safe",
@@ -290,24 +331,34 @@ export function elementPlusAdapter(
                   type: "string",
                   description: "目标标签页标题文本",
                 },
+                index: {
+                  type: "integer",
+                  description: "可选：当页面存在多个同名标签页时，指定候选序号（从 0 开始）",
+                },
               },
               required: ["label"],
               additionalProperties: false,
             },
           },
-          handler: async (input: { label: string }) => {
+          handler: async (input: { label: string; index?: number }) => {
             const target = cleanText(input?.label);
-            const root = resolveRoot(options.rootSelector);
+            const root = getScopedRoot();
             if (!target || !root) {
               return { ok: false, error: "label 不能为空" };
             }
             const items = [...root.querySelectorAll(".el-tabs__item")].filter(
               (el) => !isInsideSpotlightUi(el) && isElementVisible(el),
             );
-            const matched =
-              items.find((el) => cleanText(el.textContent) === target) ??
-              items.find((el) => cleanText(el.textContent).includes(target));
-            if (!matched || !(matched instanceof HTMLElement)) {
+            const exactMatches = items.filter(
+              (el) => cleanText(el.textContent) === target,
+            );
+            const matches =
+              exactMatches.length > 0
+                ? exactMatches
+                : items.filter((el) =>
+                    cleanText(el.textContent).includes(target),
+                  );
+            if (matches.length === 0) {
               return {
                 ok: false,
                 error: `未找到标签页「${target}」`,
@@ -316,9 +367,29 @@ export function elementPlusAdapter(
                   .filter(Boolean),
               };
             }
-            matched.click();
+            if (matches.length > 1 && input.index === undefined) {
+              return {
+                ok: false,
+                ambiguous: true,
+                error: `找到 ${matches.length} 个匹配的标签页「${target}」，请通过 index 指定具体区域`,
+                candidates: matches.map((el, idx) => ({
+                  index: idx,
+                  label: cleanText(el.textContent),
+                  context: describeElementContext(el, root),
+                })),
+              };
+            }
+            const chosen =
+              input.index !== undefined ? matches[input.index] : matches[0];
+            if (!chosen || !(chosen instanceof HTMLElement)) {
+              return {
+                ok: false,
+                error: `无效的标签页候选序号 index=${String(input.index)}`,
+              };
+            }
+            chosen.click();
             await scope.waitForReady({ timeoutMs: 3_000 });
-            return { ok: true, switchedTo: cleanText(matched.textContent) };
+            return { ok: true, switchedTo: cleanText(chosen.textContent) };
           },
         }),
         defineTool({
@@ -343,7 +414,7 @@ export function elementPlusAdapter(
             },
           },
           handler: async (input: { title?: string }) => {
-            const root = resolveRoot(options.rootSelector);
+            const root = getScopedRoot();
             if (!root) return { ok: false, error: "页面未挂载" };
             const targetTitle = cleanText(input?.title);
             const overlays = [
@@ -399,19 +470,26 @@ export function elementPlusAdapter(
                     type: "string",
                     description: "要填入的筛选值",
                   },
+                  index: {
+                    type: "integer",
+                    description: "可选：存在多个同名筛选框时指定候选序号（从 0 开始）",
+                  },
                 },
                 required: ["field", "value"],
                 additionalProperties: false,
               },
             },
-            handler: (input: { field: string; value: string }) => {
+            handler: (input: { field: string; value: string; index?: number }) => {
               const targetField = cleanText(input?.field);
               const nextVal = String(input?.value ?? "");
-              const root = resolveRoot(options.rootSelector);
+              const root = getScopedRoot();
               if (!targetField || !root) {
                 return { ok: false, error: "field 不能为空" };
               }
-              let inputEl: HTMLInputElement | HTMLTextAreaElement | null = null;
+              const matchedInputs: Array<{
+                el: HTMLInputElement | HTMLTextAreaElement;
+                label: string;
+              }> = [];
               for (const item of root.querySelectorAll(".el-form-item")) {
                 if (isInsideSpotlightUi(item) || !isElementVisible(item)) continue;
                 const label = cleanText(
@@ -422,15 +500,19 @@ export function elementPlusAdapter(
                 ) as HTMLInputElement | HTMLTextAreaElement | null;
                 if (
                   candidate &&
+                  !candidate.disabled &&
+                  !candidate.readOnly &&
                   (label === targetField ||
                     label.includes(targetField) ||
                     cleanText(candidate.placeholder).includes(targetField))
                 ) {
-                  inputEl = candidate;
-                  break;
+                  matchedInputs.push({
+                    el: candidate,
+                    label: label || cleanText(candidate.placeholder) || targetField,
+                  });
                 }
               }
-              if (!inputEl) {
+              if (matchedInputs.length === 0) {
                 for (const candidate of root.querySelectorAll(
                   ".el-input input:not([type='password']):not([type='hidden'])",
                 )) {
@@ -438,16 +520,43 @@ export function elementPlusAdapter(
                     !isInsideSpotlightUi(candidate) &&
                     isElementVisible(candidate) &&
                     candidate instanceof HTMLInputElement &&
+                    !candidate.disabled &&
+                    !candidate.readOnly &&
                     cleanText(candidate.placeholder).includes(targetField)
                   ) {
-                    inputEl = candidate;
-                    break;
+                    matchedInputs.push({
+                      el: candidate,
+                      label: cleanText(candidate.placeholder) || targetField,
+                    });
                   }
                 }
               }
-              if (!inputEl || inputEl.disabled || inputEl.readOnly) {
+              if (matchedInputs.length === 0) {
                 return { ok: false, error: `未找到可编辑筛选框「${targetField}」` };
               }
+              if (matchedInputs.length > 1 && input.index === undefined) {
+                return {
+                  ok: false,
+                  ambiguous: true,
+                  error: `找到 ${matchedInputs.length} 个匹配的筛选框「${targetField}」，请通过 index 指定具体区域`,
+                  candidates: matchedInputs.map((entry, idx) => ({
+                    index: idx,
+                    label: entry.label,
+                    context: describeElementContext(entry.el, root),
+                  })),
+                };
+              }
+              const chosenEntry =
+                input.index !== undefined
+                  ? matchedInputs[input.index]
+                  : matchedInputs[0];
+              if (!chosenEntry) {
+                return {
+                  ok: false,
+                  error: `无效的筛选框候选序号 index=${String(input.index)}`,
+                };
+              }
+              const inputEl = chosenEntry.el;
               const proto =
                 inputEl instanceof HTMLTextAreaElement
                   ? HTMLTextAreaElement.prototype
@@ -487,28 +596,50 @@ export function elementPlusAdapter(
             schema: {
               input: {
                 type: "object",
-                properties: {},
+                properties: {
+                  index: {
+                    type: "integer",
+                    description: "可选：存在多个同名按钮时指定候选序号（从 0 开始）",
+                  },
+                },
                 additionalProperties: false,
               },
             },
-            handler: async () => {
-              const root = resolveRoot(options.rootSelector);
+            handler: async (input: { index?: number }) => {
+              const root = getScopedRoot();
               if (!root) return { ok: false, error: "页面未挂载" };
-              const buttons = [...root.querySelectorAll(".el-button")].filter(
-                (el) => !isInsideSpotlightUi(el) && isElementVisible(el),
+              const matches = [...root.querySelectorAll(".el-button")].filter(
+                (el) =>
+                  !isInsideSpotlightUi(el) &&
+                  isElementVisible(el) &&
+                  cleanText(el.textContent) === targetLabel &&
+                  !el.classList.contains("is-disabled") &&
+                  !(el as HTMLButtonElement).disabled,
               );
-              const matched = buttons.find(
-                (el) => cleanText(el.textContent) === targetLabel,
-              );
-              if (
-                !matched ||
-                !(matched instanceof HTMLElement) ||
-                matched.classList.contains("is-disabled") ||
-                (matched as HTMLButtonElement).disabled
-              ) {
+              if (matches.length === 0) {
                 return {
                   ok: false,
                   error: `当前页面未找到可用的「${targetLabel}」按钮`,
+                };
+              }
+              if (matches.length > 1 && input?.index === undefined) {
+                return {
+                  ok: false,
+                  ambiguous: true,
+                  error: `找到 ${matches.length} 个同名「${targetLabel}」按钮，请通过 index 指定具体区域`,
+                  candidates: matches.map((el, idx) => ({
+                    index: idx,
+                    label: targetLabel,
+                    context: describeElementContext(el, root),
+                  })),
+                };
+              }
+              const matched =
+                input?.index !== undefined ? matches[input.index] : matches[0];
+              if (!matched || !(matched instanceof HTMLElement)) {
+                return {
+                  ok: false,
+                  error: `无效的按钮候选序号 index=${String(input?.index)}`,
                 };
               }
               matched.click();

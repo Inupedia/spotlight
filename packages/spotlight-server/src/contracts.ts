@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type {
   AgentUiContext,
+  FrontendToolManifestV1,
   CreateRunRequest,
   FrontendToolDescriptorV1,
   HostToolResultRequest,
@@ -108,6 +109,12 @@ export interface ProjectPack {
   namedTargetCatalogs?: SpotlightNamedTargetCatalog[];
   /** Soft timeout for slow knowledge providers. */
   knowledgeSoftTimeoutMs?: number;
+  /**
+   * Optional server-pinned trusted client tool manifest published by CI/CD or project ops.
+   * When present, the server uses this manifest (rather than client-submitted initialize
+   * payloads) as the authoritative root of trust for tool schemas and risk/approval gates.
+   */
+  trustedToolManifest?: FrontendToolManifestV1;
   /** Project-specific Fastify route extension hook (e.g. custom media relays or webhooks). */
   registerRoutes?: (app: FastifyInstance) => void | Promise<void>;
 }

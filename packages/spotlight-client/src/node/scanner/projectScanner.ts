@@ -1,8 +1,9 @@
 import { parse } from "@babel/parser";
 import traverseImport from "@babel/traverse";
 import * as t from "@babel/types";
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { extname, join, relative, resolve, sep } from "node:path";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { gzipSync } from "node:zlib";
 
 const traverseAst = ((
@@ -35,6 +36,8 @@ export interface ScannedCandidateAction {
   name: string;
   file: string;
   sourceKind: "store" | "service" | "composable" | "module";
+  /** Exported Pinia store hook name (e.g. `useProjectStore`) when `sourceKind === "store"`. */
+  storeExportName?: string;
   classification: "L2" | "GATED";
   recommendedTier: "context" | "navigate" | "mutate";
   requiresConfirmation: boolean;
@@ -67,7 +70,7 @@ export interface ScannedBoundTool {
 
 export interface ScannedSpotlightFileTouch {
   file: string;
-  role: "entry" | "config" | "business";
+  role: "entry" | "config" | "generated" | "business";
   loc: number;
   mechanisms: string[];
 }
@@ -91,20 +94,52 @@ export interface ScanProjectCapabilitiesOptions {
   projectRoot: string;
 }
 
+export interface GenerateIntegrationCostReportOptions
+  extends ScanProjectCapabilitiesOptions {
+  /**
+   * Optional Git baseline ref/commit (e.g. `"HEAD~1"`, `"main"`, or pre-integration SHA).
+   * When provided, computes authoritative Git-diff metrics (`git diff --numstat <gitBase>`)
+   * so refactored business code cannot hide behind zero `@inupedia/spotlight` imports.
+   */
+  gitBase?: string;
+}
+
+export interface SpotlightGitBaselineDiff {
+  baseRef: string;
+  modifiedBusinessFilesCount: number;
+  modifiedBusinessFiles: string[];
+  businessLinesAdded: number;
+  businessLinesDeleted: number;
+  entryFilesModified: string[];
+  entryLinesAdded: number;
+  handwrittenConfigFiles: string[];
+  handwrittenConfigLinesAdded: number;
+  generatedFiles: string[];
+  generatedCodeLinesAdded: number;
+}
+
 export interface SpotlightIntegrationCostReport {
   projectRoot: string;
   generatedAt: string;
+  gitDiff: SpotlightGitBaselineDiff | null;
   metrics: {
-    /** 1. Business source files importing Spotlight (excluding entry main.ts/App.vue & dedicated spotlight config files). */
+    /** 1. Business source files modified (from Git Diff when `--base` is provided, else AST SDK reference count). */
     modifiedBusinessFilesCount: number;
     modifiedBusinessFiles: string[];
+    /** AST-level count of business source files directly importing Spotlight. */
+    sdkReferencedBusinessFilesCount: number;
+    sdkReferencedBusinessFiles: string[];
     /** Entry bootstrap files (e.g. src/main.ts, src/App.vue). */
     entryBootstrapFilesCount: number;
     entryBootstrapFiles: string[];
-    /** 2. Dedicated Spotlight config/integration files & total LOC. */
+    /** 2. Dedicated Spotlight handwritten config/integration files & total LOC. */
     spotlightConfigFilesCount: number;
     spotlightConfigFiles: string[];
     spotlightIntegrationLoc: number;
+    /** Auto-generated Spotlight binding files & total LOC (e.g. spotlight.generated.ts). */
+    generatedBindingFilesCount: number;
+    generatedBindingFiles: string[];
+    generatedBindingsLoc: number;
     /** 3. Hand-written defineTool / defineClientTool wrappers count. */
     manualToolWrappersCount: number;
     /** 4. Hand-written .inupedia/skills SKILL.md files count. */
@@ -203,6 +238,10 @@ function walkProjectFiles(rootDir: string): string[] {
 
   if (hasSrcDir) {
     for (const cfgName of [
+      "spotlight.generated.ts",
+      "spotlight.generated.mts",
+      "spotlight.generated.js",
+      "spotlight.generated.mjs",
       "spotlight.config.ts",
       "spotlight.config.mts",
       "spotlight.config.js",
@@ -296,8 +335,15 @@ function extractVueBlocks(sfc: string): {
 
 function classifySpotlightFileRole(
   relPath: string,
-): "entry" | "config" | "business" {
+): "entry" | "config" | "generated" | "business" {
   const norm = relPath.toLowerCase();
+  if (
+    /^spotlight\.generated\.[cm]?[jt]s$/i.test(norm) ||
+    /\.spotlight\.generated\.[cm]?[jt]s$/i.test(norm) ||
+    /(^|\/)spotlight\/generated\.[cm]?[jt]s$/i.test(norm)
+  ) {
+    return "generated";
+  }
   if (
     /^spotlight\.config\.[cm]?[jt]s$/i.test(norm) ||
     /(^|\/)spotlight\/.*$/i.test(norm) ||
@@ -619,6 +665,7 @@ export function scanProjectCapabilities(
         fnNode: t.Function,
         commentOwner: t.Node,
         overrideKind?: ScannedCandidateAction["sourceKind"],
+        storeExportName?: string,
       ) => {
         const kind = overrideKind ?? candidateSourceKind;
         if (!kind) return;
@@ -633,6 +680,7 @@ export function scanProjectCapabilities(
           name: fnName,
           file: relPath,
           sourceKind: kind,
+          ...(storeExportName ? { storeExportName } : {}),
           classification: isGated ? "GATED" : "L2",
           recommendedTier: isGated
             ? "mutate"
@@ -961,6 +1009,15 @@ export function scanProjectCapabilities(
               }
             }
           } else if (calleeName === "defineStore") {
+            let storeExportName: string | undefined;
+            if (
+              path.parentPath.isVariableDeclarator() &&
+              t.isIdentifier(path.parentPath.node.id) &&
+              path.parentPath.parentPath.isVariableDeclaration() &&
+              path.parentPath.parentPath.parentPath.isExportNamedDeclaration()
+            ) {
+              storeExportName = path.parentPath.node.id.name;
+            }
             // Pinia store setup function or options actions
             const storeArg =
               path.node.arguments.length >= 2
@@ -973,7 +1030,13 @@ export function scanProjectCapabilities(
               if (t.isBlockStatement(storeArg.body)) {
                 for (const stmt of storeArg.body.body) {
                   if (t.isFunctionDeclaration(stmt) && stmt.id) {
-                    recordCandidateFn(stmt.id.name, stmt, stmt, "store");
+                    recordCandidateFn(
+                      stmt.id.name,
+                      stmt,
+                      stmt,
+                      "store",
+                      storeExportName,
+                    );
                   } else if (t.isVariableDeclaration(stmt)) {
                     for (const item of stmt.declarations) {
                       if (
@@ -981,7 +1044,13 @@ export function scanProjectCapabilities(
                         (t.isArrowFunctionExpression(item.init) ||
                           t.isFunctionExpression(item.init))
                       ) {
-                        recordCandidateFn(item.id.name, item.init, stmt, "store");
+                        recordCandidateFn(
+                          item.id.name,
+                          item.init,
+                          stmt,
+                          "store",
+                          storeExportName,
+                        );
                       }
                     }
                   }
@@ -992,7 +1061,13 @@ export function scanProjectCapabilities(
               if (actionsObj) {
                 for (const prop of actionsObj.properties) {
                   if (t.isObjectMethod(prop) && t.isIdentifier(prop.key)) {
-                    recordCandidateFn(prop.key.name, prop, prop, "store");
+                    recordCandidateFn(
+                      prop.key.name,
+                      prop,
+                      prop,
+                      "store",
+                      storeExportName,
+                    );
                   }
                 }
               }
@@ -1169,13 +1244,132 @@ function measureSpotlightBundleBytes(projectRoot: string): {
   };
 }
 
+function computeGitBaselineDiff(
+  projectRoot: string,
+  gitBase?: string,
+): SpotlightGitBaselineDiff | null {
+  const baseRef = gitBase?.trim();
+  if (!baseRef) return null;
+  if (!existsSync(join(projectRoot, ".git"))) return null;
+
+  const isSourceOrIntegrationFile = (relPath: string): boolean => {
+    if (isTestFile(relPath) || /\.d\.[cm]?ts$/i.test(relPath)) return false;
+    if (/^spotlight\.(config|generated)\.[cm]?[jt]s$/i.test(relPath)) {
+      return true;
+    }
+    if (!relPath.startsWith("src/")) return false;
+    const ext = extname(relPath).toLowerCase();
+    return (
+      ext === ".ts" ||
+      ext === ".tsx" ||
+      ext === ".js" ||
+      ext === ".jsx" ||
+      ext === ".mts" ||
+      ext === ".mjs" ||
+      ext === ".vue"
+    );
+  };
+
+  try {
+    const diffOut = execFileSync(
+      "git",
+      ["diff", "--numstat", baseRef],
+      { cwd: projectRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const untrackedOut = execFileSync(
+      "git",
+      ["ls-files", "--others", "--exclude-standard"],
+      { cwd: projectRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+
+    const fileStats = new Map<string, { added: number; deleted: number }>();
+
+    for (const line of diffOut.split(/\r?\n/u)) {
+      if (!line.trim()) continue;
+      const parts = line.split("\t");
+      if (parts.length < 3) continue;
+      const added = Number.parseInt(parts[0] ?? "0", 10);
+      const deleted = Number.parseInt(parts[1] ?? "0", 10);
+      const rawPath = parts[parts.length - 1]?.trim() ?? "";
+      const relPath = rawPath.includes(" => ")
+        ? rawPath.split(" => ").pop()!.replace(/[{}]/gu, "").trim()
+        : rawPath;
+      if (!relPath || !isSourceOrIntegrationFile(relPath)) continue;
+      fileStats.set(relPath, {
+        added: Number.isFinite(added) ? added : 0,
+        deleted: Number.isFinite(deleted) ? deleted : 0,
+      });
+    }
+
+    for (const line of untrackedOut.split(/\r?\n/u)) {
+      const relPath = line.trim();
+      if (!relPath || fileStats.has(relPath)) continue;
+      if (!isSourceOrIntegrationFile(relPath)) continue;
+      let added = 0;
+      try {
+        added = countNonEmptyLoc(readFileSync(join(projectRoot, relPath), "utf8"));
+      } catch {
+        added = 0;
+      }
+      fileStats.set(relPath, { added, deleted: 0 });
+    }
+
+    const modifiedBusinessFiles: string[] = [];
+    let businessLinesAdded = 0;
+    let businessLinesDeleted = 0;
+    const entryFilesModified: string[] = [];
+    let entryLinesAdded = 0;
+    const handwrittenConfigFiles: string[] = [];
+    let handwrittenConfigLinesAdded = 0;
+    const generatedFiles: string[] = [];
+    let generatedCodeLinesAdded = 0;
+
+    for (const [relPath, stat] of [...fileStats.entries()].sort((a, b) =>
+      a[0].localeCompare(b[0]),
+    )) {
+      const role = classifySpotlightFileRole(relPath);
+      if (role === "generated") {
+        generatedFiles.push(relPath);
+        generatedCodeLinesAdded += stat.added;
+      } else if (role === "config") {
+        handwrittenConfigFiles.push(relPath);
+        handwrittenConfigLinesAdded += stat.added;
+      } else if (role === "entry") {
+        entryFilesModified.push(relPath);
+        entryLinesAdded += stat.added;
+      } else {
+        modifiedBusinessFiles.push(relPath);
+        businessLinesAdded += stat.added;
+        businessLinesDeleted += stat.deleted;
+      }
+    }
+
+    return {
+      baseRef,
+      modifiedBusinessFilesCount: modifiedBusinessFiles.length,
+      modifiedBusinessFiles,
+      businessLinesAdded,
+      businessLinesDeleted,
+      entryFilesModified,
+      entryLinesAdded,
+      handwrittenConfigFiles,
+      handwrittenConfigLinesAdded,
+      generatedFiles,
+      generatedCodeLinesAdded,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function generateIntegrationCostReport(
-  options: ScanProjectCapabilitiesOptions,
+  options: GenerateIntegrationCostReportOptions,
 ): SpotlightIntegrationCostReport {
   const scan = scanProjectCapabilities(options);
   const manifestTools = readManifestIfPresent(scan.projectRoot);
+  const gitDiff = computeGitBaselineDiff(scan.projectRoot, options.gitBase);
 
-  const businessFiles = scan.touchedFiles
+  const sdkReferencedBusinessFiles = scan.touchedFiles
     .filter((item) => item.role === "business")
     .map((item) => item.file);
   const entryFiles = scan.touchedFiles
@@ -1184,7 +1378,14 @@ export function generateIntegrationCostReport(
   const configTouches = scan.touchedFiles.filter(
     (item) => item.role === "config",
   );
+  const generatedTouches = scan.touchedFiles.filter(
+    (item) => item.role === "generated",
+  );
   const spotlightIntegrationLoc = configTouches.reduce(
+    (sum, item) => sum + item.loc,
+    0,
+  );
+  const generatedBindingsLoc = generatedTouches.reduce(
     (sum, item) => sum + item.loc,
     0,
   );
@@ -1241,18 +1442,27 @@ export function generateIntegrationCostReport(
   ).length;
 
   const bundle = measureSpotlightBundleBytes(scan.projectRoot);
+  const effectiveBusinessFiles = gitDiff
+    ? gitDiff.modifiedBusinessFiles
+    : sdkReferencedBusinessFiles;
 
   return {
     projectRoot: scan.projectRoot,
     generatedAt: new Date().toISOString(),
+    gitDiff,
     metrics: {
-      modifiedBusinessFilesCount: businessFiles.length,
-      modifiedBusinessFiles: businessFiles,
+      modifiedBusinessFilesCount: effectiveBusinessFiles.length,
+      modifiedBusinessFiles: effectiveBusinessFiles,
+      sdkReferencedBusinessFilesCount: sdkReferencedBusinessFiles.length,
+      sdkReferencedBusinessFiles,
       entryBootstrapFilesCount: entryFiles.length,
       entryBootstrapFiles: entryFiles,
       spotlightConfigFilesCount: configTouches.length,
       spotlightConfigFiles: configTouches.map((c) => c.file),
       spotlightIntegrationLoc,
+      generatedBindingFilesCount: generatedTouches.length,
+      generatedBindingFiles: generatedTouches.map((g) => g.file),
+      generatedBindingsLoc,
       manualToolWrappersCount: scan.manualToolWrappersCount,
       manualSkillsCount: scan.manualSkillsCount,
       registeredToolsTotal,
@@ -1289,20 +1499,28 @@ export function formatIntegrationCostReportMarkdown(
   report: SpotlightIntegrationCostReport,
 ): string {
   const m = report.metrics;
+  const g = report.gitDiff;
+  const businessSourceNote = g
+    ? `Git diff vs \`${g.baseRef}\` (+${g.businessLinesAdded}/-${g.businessLinesDeleted} lines); AST SDK refs: ${m.sdkReferencedBusinessFilesCount}`
+    : m.modifiedBusinessFilesCount === 0
+      ? "Zero AST SDK references in business files (pass `--base <sha>` for Git diff audit)"
+      : m.modifiedBusinessFiles.map((f) => `\`${f}\``).join(", ");
+
   const lines: string[] = [
     "# Spotlight 1.0 Integration Cost & Capability Audit Report",
     "",
     `- **Project Root**: \`${report.projectRoot}\``,
     `- **Generated At**: \`${report.generatedAt}\``,
     `- **Scanned Source Files**: \`${report.scan.scannedFilesCount}\``,
+    ...(g ? [`- **Git Baseline**: \`${g.baseRef}\``] : []),
     "",
     "## 1. 11-Point Integration Cost Scorecard",
     "",
     "| # | Metric | Value | Notes |",
     "| - | ------ | ----- | ----- |",
-    `| 1 | Business Source Files Modified | **${m.modifiedBusinessFilesCount}** | ${m.modifiedBusinessFilesCount === 0 ? "Zero business file invasion (centralized mode)" : m.modifiedBusinessFiles.map((f) => `\`${f}\``).join(", ")} |`,
-    `| 2 | Spotlight Config / Adapter Files | **${m.spotlightConfigFilesCount}** (\`${m.spotlightIntegrationLoc} LOC\`) | Entry bootstrap: ${m.entryBootstrapFiles.length > 0 ? m.entryBootstrapFiles.map((f) => `\`${f}\``).join(", ") : "none"} |`,
-    `| 3 | Manual \`defineTool\` Wrappers | **${m.manualToolWrappersCount}** | Prefer \`defineSpotlightBindings\` / \`spotlightExpose\` / \`useSpotlightResource\` |`,
+    `| 1 | Business Source Files Modified | **${m.modifiedBusinessFilesCount}** | ${businessSourceNote} |`,
+    `| 2 | Spotlight Config & Generated LOC | **${m.spotlightConfigFilesCount}** manual (\`${m.spotlightIntegrationLoc} LOC\`) / **${m.generatedBindingFilesCount}** gen (\`${m.generatedBindingsLoc} LOC\`) | Entry bootstrap: ${m.entryBootstrapFiles.length > 0 ? m.entryBootstrapFiles.map((f) => `\`${f}\``).join(", ") : "none"} |`,
+    `| 3 | Manual \`defineTool\` Wrappers | **${m.manualToolWrappersCount}** | Prefer \`spotlight generate\` + \`defineSpotlightBindings\` overrides |`,
     `| 4 | Manual \`SKILL.md\` Files | **${m.manualSkillsCount}** | Spotlight 1.0 DSH uses native tool discovery without mandatory skills |`,
     `| 5 | Registered Tools (${m.registeredToolsSource}) | **${m.registeredToolsTotal}** | \`context: ${m.toolsByTier.context}\`, \`navigate: ${m.toolsByTier.navigate}\`, \`mutate: ${m.toolsByTier.mutate}\` (\`deferLoading: ${m.deferredToolsCount}\`) |`,
     `| 6 | Unconfirmed \`mutate\` / High-Risk Tools | **${m.unconfirmedMutateToolsCount}** | ${m.unconfirmedMutateToolsCount === 0 ? "All mutate tools enforce `requiresConfirmation: true`" : m.unconfirmedMutateTools.map((t) => `\`${t}\``).join(", ")} |`,
@@ -1314,8 +1532,22 @@ export function formatIntegrationCostReportMarkdown(
     "",
   ];
 
+  if (g) {
+    lines.push(
+      `## 2. Git Baseline Diff Breakdown (vs \`${g.baseRef}\`)`,
+      "",
+      "| Source Category | Files Modified | Lines Added | Lines Deleted | Files |",
+      "| --------------- | -------------- | ----------- | ------------- | ----- |",
+      `| Business Source (\`src/**\`) | **${g.modifiedBusinessFilesCount}** | +${g.businessLinesAdded} | -${g.businessLinesDeleted} | ${g.modifiedBusinessFiles.length ? g.modifiedBusinessFiles.map((f) => `\`${f}\``).join(", ") : "none"} |`,
+      `| Entry Bootstrap (\`main.*\`, \`App.vue\`) | **${g.entryFilesModified.length}** | +${g.entryLinesAdded} | — | ${g.entryFilesModified.length ? g.entryFilesModified.map((f) => `\`${f}\``).join(", ") : "none"} |`,
+      `| Handwritten Config (\`spotlight.config.*\`) | **${g.handwrittenConfigFiles.length}** | +${g.handwrittenConfigLinesAdded} | — | ${g.handwrittenConfigFiles.length ? g.handwrittenConfigFiles.map((f) => `\`${f}\``).join(", ") : "none"} |`,
+      `| Auto-Generated Bindings (\`spotlight.generated.*\`) | **${g.generatedFiles.length}** | +${g.generatedCodeLinesAdded} | — | ${g.generatedFiles.length ? g.generatedFiles.map((f) => `\`${f}\``).join(", ") : "none"} |`,
+      "",
+    );
+  }
+
   if (report.scan.l3Modules.length > 0) {
-    lines.push("## 2. L3 Heavy Canvas / GIS / BIM / 3D Modules", "");
+    lines.push("## 3. L3 Heavy Canvas / GIS / BIM / 3D Modules", "");
     for (const mod of report.scan.l3Modules) {
       lines.push(
         `- \`${mod.file}\` — engines: ${mod.engines.map((e) => `\`${e}\``).join(", ")} | ready barrier: **${mod.hasReadyGate ? "yes" : "recommended (`useSpotlightReady`)"}**`,
@@ -1328,7 +1560,7 @@ export function formatIntegrationCostReportMarkdown(
     .filter((c) => c.classification === "L2" && !c.alreadyBound)
     .slice(0, 15);
   if (unboundL2.length > 0) {
-    lines.push("## 3. Top Unbound L2 Read / Query Candidates (Zero-Diff via `spotlight.config.ts`)", "");
+    lines.push("## 4. Top Unbound L2 Read / Query Candidates (Run `npx spotlight generate`)", "");
     for (const cand of unboundL2) {
       const sig = cand.params.map((p) => `${p.name}${p.required ? "" : "?"}: ${p.type}`).join(", ");
       lines.push(
@@ -1342,7 +1574,7 @@ export function formatIntegrationCostReportMarkdown(
     .filter((c) => c.classification === "GATED")
     .slice(0, 15);
   if (gatedSample.length > 0) {
-    lines.push("## 4. GATED Mutating Candidates (Default-Denied; Require `confirm: true` if Exposed)", "");
+    lines.push("## 5. GATED Mutating Candidates (Default-Denied; Require `confirm: true` if Exposed)", "");
     for (const cand of gatedSample) {
       lines.push(
         `- \`${cand.name}\` in \`${cand.file}\` (\`${cand.sourceKind}\`, bound: **${cand.alreadyBound ? "yes" : "no (blocked)"}**)`,
@@ -1352,4 +1584,275 @@ export function formatIntegrationCostReportMarkdown(
   }
 
   return lines.join("\n");
+}
+
+export interface SpotlightBindingOverride {
+  description?: string;
+  enabled?: boolean;
+  /** Promote a GATED action only when explicitly authorized with `confirm: true`. */
+  confirm?: boolean;
+}
+
+export interface GenerateProjectBindingsOptions {
+  projectRoot: string;
+  /** Output file path relative to `projectRoot` (defaults to `"spotlight.generated.ts"`). */
+  outFile?: string;
+  /** Case-insensitive path/symbol substrings to exclude (merged with default auth/payment/internal exclusions). */
+  exclude?: string[];
+  /** Optional semantic overrides or explicit GATED promotions (`confirm: true`). */
+  overrides?: Record<string, SpotlightBindingOverride>;
+  /** Runtime package import specifier (defaults to `"@inupedia/spotlight"`). */
+  runtimeImport?: string;
+}
+
+export interface GenerateProjectBindingsResult {
+  code: string;
+  generatedTools: string[];
+  skippedExcluded: string[];
+  blockedGated: string[];
+}
+
+const DEFAULT_GENERATE_EXCLUDES = [
+  "auth",
+  "login",
+  "logout",
+  "token",
+  "password",
+  "secret",
+  "payment",
+  "internal",
+];
+
+function mapScannedParamType(
+  rawType: string,
+): "string" | "number" | "boolean" | "array" | "object" {
+  if (rawType === "string" || rawType.includes('"')) return "string";
+  if (rawType === "number") return "number";
+  if (rawType === "boolean") return "boolean";
+  if (rawType === "array") return "array";
+  return "object";
+}
+
+function toImportSpecifier(fromDir: string, targetFileAbs: string): string {
+  let rel = toPosixPath(relative(fromDir, targetFileAbs));
+  rel = rel.replace(/\.[cm]?[jt]sx?$/iu, "");
+  if (!rel.startsWith(".")) rel = `./${rel}`;
+  return rel;
+}
+
+/**
+ * Automatically generates zero-business-diff `defineSpotlightBindings` TypeScript code
+ * for discovered safe `L2` service/composable/Pinia read & UI actions.
+ *
+ * - `GATED` mutating candidates are strictly blocked by default (unless explicitly enabled
+ *   with `confirm: true` in `overrides`).
+ * - Sensitive modules (`auth`, `login`, `token`, `payment`, `internal`, plus `options.exclude`)
+ *   are excluded automatically.
+ * - Generated `spotlight.generated.ts` loads before manual `spotlight.config.ts` so developers
+ *   only maintain exceptions and overrides in `spotlight.config.ts`.
+ */
+export function generateProjectBindings(
+  options: GenerateProjectBindingsOptions,
+): GenerateProjectBindingsResult {
+  const projectRoot = resolve(options.projectRoot);
+  const outAbs = resolve(projectRoot, options.outFile ?? "spotlight.generated.ts");
+  const outDir = dirname(outAbs);
+  const runtimeImport = options.runtimeImport ?? "@inupedia/spotlight";
+  const excludePatterns = [
+    ...DEFAULT_GENERATE_EXCLUDES,
+    ...(options.exclude ?? []),
+  ]
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const overrides = options.overrides ?? {};
+
+  const scan = scanProjectCapabilities({ projectRoot });
+  const generatedTools: string[] = [];
+  const skippedExcluded: string[] = [];
+  const blockedGated: string[] = [];
+
+  const importMap = new Map<string, Set<string>>();
+  const bindingEntries: string[] = [];
+  const usedToolNames = new Set<string>();
+  let aliasCounter = 0;
+
+  for (const cand of scan.candidates) {
+    if (cand.file.endsWith(".vue")) continue;
+    const baseKey =
+      cand.sourceKind === "store" && cand.storeExportName
+        ? `${cand.storeExportName.replace(/^use/u, "").replace(/Store$/u, "").replace(/^[A-Z]/u, (c) => c.toLowerCase())}_${cand.name}`
+        : cand.name;
+    const override = overrides[baseKey] ?? overrides[cand.name];
+
+    if (override?.enabled === false) {
+      skippedExcluded.push(baseKey);
+      continue;
+    }
+
+    const haystack = `${cand.file}::${cand.name}`.toLowerCase();
+    const isExcluded =
+      override?.enabled !== true &&
+      excludePatterns.some((pat) => haystack.includes(pat));
+    if (isExcluded) {
+      skippedExcluded.push(baseKey);
+      continue;
+    }
+
+    if (cand.classification === "GATED" && override?.confirm !== true) {
+      blockedGated.push(`${cand.name} (${cand.file})`);
+      continue;
+    }
+
+    if (cand.sourceKind === "store" && !cand.storeExportName) {
+      continue;
+    }
+
+    let toolName = baseKey;
+    if (usedToolNames.has(toolName)) {
+      aliasCounter += 1;
+      toolName = `${baseKey}_${aliasCounter}`;
+    }
+    usedToolNames.add(toolName);
+
+    const absTarget = join(projectRoot, cand.file);
+    const importSpec = toImportSpecifier(outDir, absTarget);
+    const desc =
+      override?.description?.trim() ||
+      cand.description?.trim() ||
+      `调用 ${cand.file} 中的 ${cand.name}`;
+    const confirmLine =
+      override?.confirm === true ? `\n    confirm: true,` : "";
+
+    if (cand.sourceKind === "store" && cand.storeExportName) {
+      let symbols = importMap.get(importSpec);
+      if (!symbols) {
+        symbols = new Set();
+        importMap.set(importSpec, symbols);
+      }
+      symbols.add(cand.storeExportName);
+
+      const validParams = cand.params.filter((p) => p.name && p.type !== "object");
+      const paramsBlock =
+        validParams.length > 0
+          ? `\n    params: {\n${validParams
+              .map(
+                (p) =>
+                  `      ${JSON.stringify(p.name)}: { type: ${JSON.stringify(mapScannedParamType(p.type))}, required: ${p.required} },`,
+              )
+              .join("\n")}\n    },`
+          : "";
+      const callArgs = cand.params
+        .map((p) => `(input as Record<string, any>)?.[${JSON.stringify(p.name)}]`)
+        .join(", ");
+
+      bindingEntries.push(
+        `  ${JSON.stringify(toolName)}: {\n    description: ${JSON.stringify(desc)},${paramsBlock}${confirmLine}\n    handler: (input: Record<string, unknown>) => ${cand.storeExportName}().${cand.name}(${callArgs}),\n  },`,
+      );
+    } else {
+      aliasCounter += 1;
+      const localAlias = `__sp_${cand.name}_${aliasCounter}`;
+      let symbols = importMap.get(importSpec);
+      if (!symbols) {
+        symbols = new Set();
+        importMap.set(importSpec, symbols);
+      }
+      symbols.add(`${cand.name} as ${localAlias}`);
+
+      bindingEntries.push(
+        `  ${JSON.stringify(toolName)}: {\n    description: ${JSON.stringify(desc)},${confirmLine}\n    handler: ${localAlias},\n  },`,
+      );
+    }
+
+    generatedTools.push(toolName);
+  }
+
+  const importLines: string[] = [
+    `// AUTO-GENERATED BY \`spotlight generate\` — DO NOT EDIT DIRECTLY.`,
+    `// Place custom descriptions, exclusions, and \`confirm: true\` write promotions in \`spotlight.config.ts\`.`,
+    `import { defineSpotlightBindings } from ${JSON.stringify(runtimeImport)};`,
+  ];
+
+  for (const [spec, symbols] of [...importMap.entries()].sort((a, b) =>
+    a[0].localeCompare(b[0]),
+  )) {
+    importLines.push(
+      `import { ${[...symbols].sort().join(", ")} } from ${JSON.stringify(spec)};`,
+    );
+  }
+
+  if (blockedGated.length > 0) {
+    importLines.push(
+      "",
+      `// GATED mutations blocked by default (${blockedGated.length}):`,
+      ...blockedGated.slice(0, 20).map((g) => `//   - ${g}`),
+    );
+  }
+
+  const code = [
+    ...importLines,
+    "",
+    "export default defineSpotlightBindings({",
+    ...bindingEntries,
+    "});",
+    "",
+  ].join("\n");
+
+  return {
+    code,
+    generatedTools,
+    skippedExcluded,
+    blockedGated,
+  };
+}
+
+export interface VerifyProjectIntegrationOptions
+  extends GenerateIntegrationCostReportOptions {
+  /** Maximum allowed modified business source files (e.g. `0` for strict zero-business-diff). */
+  maxModifiedBusinessFiles?: number;
+}
+
+export interface VerifyProjectIntegrationResult {
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  report: SpotlightIntegrationCostReport;
+}
+
+export function verifyProjectIntegration(
+  options: VerifyProjectIntegrationOptions,
+): VerifyProjectIntegrationResult {
+  const report = generateIntegrationCostReport(options);
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  if (report.metrics.unconfirmedMutateToolsCount > 0) {
+    errors.push(
+      `Found ${report.metrics.unconfirmedMutateToolsCount} mutate/high-risk tool(s) missing requiresConfirmation: ${report.metrics.unconfirmedMutateTools.join(", ")}`,
+    );
+  }
+
+  if (
+    options.maxModifiedBusinessFiles !== undefined &&
+    report.metrics.modifiedBusinessFilesCount > options.maxModifiedBusinessFiles
+  ) {
+    errors.push(
+      `Modified business source files (${report.metrics.modifiedBusinessFilesCount}) exceeded budget (${options.maxModifiedBusinessFiles}): ${report.metrics.modifiedBusinessFiles.join(", ")}`,
+    );
+  }
+
+  if (
+    report.metrics.l3EngineModulesCount > 0 &&
+    report.metrics.readyBarriersCount === 0
+  ) {
+    warnings.push(
+      `Detected ${report.metrics.l3EngineModulesCount} L3 GIS/3D module(s) without a useSpotlightReady / registerReadyBarrier readiness gate.`,
+    );
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    report,
+  };
 }

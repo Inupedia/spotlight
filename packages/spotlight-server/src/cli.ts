@@ -1,6 +1,9 @@
 #!/usr/bin/env node
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import type { FrontendToolManifestV1 } from "@inupedia/spotlight-protocol";
+import type { ProjectPack } from "./contracts.js";
 import {
   fetchAvailableModels,
   SpotlightDshRuntime,
@@ -83,6 +86,39 @@ export function resolveModelConfigs(env: NodeJS.ProcessEnv = process.env) {
   return { modelConfig };
 }
 
+export async function resolveServerSecurityConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  project?: Partial<ProjectPack>,
+): Promise<{
+  enforceServerApprovals: boolean;
+  enforceTrustedManifest: boolean;
+  trustedToolManifest?: FrontendToolManifestV1;
+}> {
+  const enforceServerApprovals =
+    env.SPOTLIGHT_ENFORCE_SERVER_APPROVALS?.trim().toLowerCase() !== "false";
+
+  let trustedToolManifest = project?.trustedToolManifest;
+  const manifestPath = env.SPOTLIGHT_TRUSTED_MANIFEST_PATH?.trim();
+  if (manifestPath) {
+    const raw = await readFile(path.resolve(manifestPath), "utf8");
+    trustedToolManifest = JSON.parse(raw) as FrontendToolManifestV1;
+  }
+
+  const rawEnforceManifest = env.SPOTLIGHT_ENFORCE_TRUSTED_MANIFEST?.trim().toLowerCase();
+  const enforceTrustedManifest =
+    rawEnforceManifest === "true"
+      ? true
+      : rawEnforceManifest === "false"
+        ? false
+        : Boolean(trustedToolManifest);
+
+  return {
+    enforceServerApprovals,
+    enforceTrustedManifest,
+    ...(trustedToolManifest ? { trustedToolManifest } : {}),
+  };
+}
+
 let cachedModelCatalog: {
   models: Awaited<ReturnType<typeof fetchAvailableModels>>;
   expiresAt: number;
@@ -108,6 +144,12 @@ export async function main(): Promise<void> {
     modelConfig,
     defaultModel: modelConfig.model,
     sessionsDir: path.join(stateDir, "dsh-sessions"),
+    ...(process.env.SPOTLIGHT_SESSION_IDLE_TTL_MS
+      ? { sessionIdleTtlMs: Number(process.env.SPOTLIGHT_SESSION_IDLE_TTL_MS) }
+      : {}),
+    ...(process.env.SPOTLIGHT_MAX_LIVE_SESSIONS
+      ? { maxLiveSessions: Number(process.env.SPOTLIGHT_MAX_LIVE_SESSIONS) }
+      : {}),
   });
 
   const softTimeoutMs = Number(
@@ -116,6 +158,8 @@ export async function main(): Promise<void> {
   if (Number.isFinite(softTimeoutMs) && softTimeoutMs > 0) {
     project.knowledgeSoftTimeoutMs = softTimeoutMs;
   }
+
+  const securityConfig = await resolveServerSecurityConfig(process.env, project);
 
   const manager = new RunManager({
     project,
@@ -151,8 +195,9 @@ export async function main(): Promise<void> {
     hostActionTimeoutMs: Number(
       process.env.SPOTLIGHT_HOST_ACTION_TIMEOUT_MS ?? 30_000,
     ),
-    enforceServerApprovals:
-      process.env.SPOTLIGHT_ENFORCE_SERVER_APPROVALS === "true",
+    enforceServerApprovals: securityConfig.enforceServerApprovals,
+    enforceTrustedManifest: securityConfig.enforceTrustedManifest,
+    trustedToolManifest: securityConfig.trustedToolManifest,
   });
 
   const app = await buildServer({

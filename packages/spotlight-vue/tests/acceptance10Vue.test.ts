@@ -285,13 +285,229 @@ describe("Spotlight 1.0 Vue Acceptance Suite (#3-UI, #7, #8, #9, #11-ElementPlus
       },
     });
 
-    // Verify graceful timeout degradation when scene stays busy
+    // Verify graceful timeout degradation + _readiness injection + requiresReady tool gating
     gisLoaded.value = false;
     const timeoutRes = await scope.waitForReady({ timeoutMs: 50 });
     expect(timeoutRes.ready).toBe(false);
+    expect(timeoutRes.status).toBe("not_ready");
     expect(timeoutRes.timedOut).toContain("cesium-ecology-layers");
+    expect(scope.composeEffectiveUiContext()).toMatchObject({
+      _readiness: {
+        status: "not_ready",
+        ready: false,
+        timedOut: ["cesium-ecology-layers"],
+      },
+    });
 
     app.unmount();
+  });
+
+  it("P0-5: gates tools declaring requiresReady while allowing independent tools to continue operating", async () => {
+    const mapReady = ref(false);
+
+    const MixedScene = defineComponent({
+      setup() {
+        useSpotlightReady(() => mapReady.value, {
+          label: "gis-engine",
+          timeoutMs: 80,
+        });
+        useSpotlight(
+          {
+            flyToDam: {
+              description: "飞向大坝三维视角",
+              handler: () => ({ flew: true }),
+            },
+          },
+          { requiresReady: "gis-engine" },
+        );
+        useSpotlight({
+          openHelpDrawer: {
+            description: "打开帮助说明抽屉",
+            handler: () => ({ helpOpened: true }),
+          },
+        });
+        return () => h("div", "Mixed Scene");
+      },
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const app = createApp(MixedScene);
+    app.use(createPinia());
+    app.use(
+      createSpotlight({
+        projectId: "mixed-gis",
+        server: "http://localhost:8787",
+        enabled: false,
+        isolateAutoDiscovered: true,
+      }),
+    );
+    app.mount(host);
+
+    const scope = (app._context.provides as Record<symbol, unknown>)[
+      SPOTLIGHT_SCOPE_KEY as unknown as symbol
+    ] as SpotlightScope;
+    const reg = getSpotlightClientTools(scope);
+
+    // While gis-engine is not ready, flyToDam is withheld from activeTools, but openHelpDrawer stays active!
+    const unreadyActive = scope
+      .collectActiveToolDescriptors([])
+      .map((t) => t.name);
+    expect(unreadyActive).not.toContain("flyToDam");
+    expect(unreadyActive).toContain("openHelpDrawer");
+    await expect(reg.execute("flyToDam", {})).resolves.toMatchObject({
+      ok: false,
+      status: "not_ready",
+      timedOut: ["gis-engine"],
+    });
+    await expect(reg.execute("openHelpDrawer", {})).resolves.toEqual({
+      helpOpened: true,
+    });
+
+    // Once gis-engine becomes ready, flyToDam automatically unlocks!
+    mapReady.value = true;
+    await scope.waitForReady({ timeoutMs: 200 });
+    const readyActive = scope
+      .collectActiveToolDescriptors([])
+      .map((t) => t.name);
+    expect(readyActive).toContain("flyToDam");
+    await expect(reg.execute("flyToDam", {})).resolves.toEqual({ flew: true });
+
+    app.unmount();
+  });
+
+  it("P0-6 & P1-1: scopes Element Plus DOM to each Vue app container by default and disambiguates duplicate same-name tabs", async () => {
+    const hostA = document.createElement("div");
+    hostA.id = "vue-app-a";
+    const hostB = document.createElement("div");
+    hostB.id = "vue-app-b";
+    document.body.append(hostA, hostB);
+
+    let appATab0Clicked = 0;
+    let appATab1Clicked = 0;
+    let appBTabClicked = 0;
+
+    const AppA = defineComponent({
+      setup() {
+        return () =>
+          h("div", [
+            h("section", { id: "overview-card" }, [
+              h("div", { class: "el-tabs" }, [
+                h(
+                  "div",
+                  {
+                    class: "el-tabs__item",
+                    onClick: () => {
+                      appATab0Clicked += 1;
+                    },
+                  },
+                  "详情",
+                ),
+              ]),
+            ]),
+            h("section", { id: "progress-card" }, [
+              h("div", { class: "el-tabs" }, [
+                h(
+                  "div",
+                  {
+                    class: "el-tabs__item",
+                    onClick: () => {
+                      appATab1Clicked += 1;
+                    },
+                  },
+                  "详情",
+                ),
+              ]),
+            ]),
+          ]);
+      },
+    });
+
+    const AppB = defineComponent({
+      setup() {
+        return () =>
+          h("div", { class: "el-tabs" }, [
+            h(
+              "div",
+              {
+                class: "el-tabs__item",
+                onClick: () => {
+                  appBTabClicked += 1;
+                },
+              },
+              "外部应用独占标签",
+            ),
+          ]);
+      },
+    });
+
+    const appA = createApp(AppA);
+    appA.use(createPinia());
+    appA.use(
+      createSpotlight({
+        projectId: "app-a",
+        server: "http://localhost:8787",
+        enabled: false,
+        isolateAutoDiscovered: true,
+        // Notice: NO rootSelector passed! Must auto-scope to #vue-app-a!
+        adapters: [elementPlusAdapter()],
+      }),
+    );
+    appA.mount(hostA);
+
+    const appB = createApp(AppB);
+    appB.use(createPinia());
+    appB.use(
+      createSpotlight({
+        projectId: "app-b",
+        server: "http://localhost:8787",
+        enabled: false,
+        isolateAutoDiscovered: true,
+        adapters: [elementPlusAdapter()],
+      }),
+    );
+    appB.mount(hostB);
+
+    const scopeA = (appA._context.provides as Record<symbol, unknown>)[
+      SPOTLIGHT_SCOPE_KEY as unknown as symbol
+    ] as SpotlightScope;
+    const regA = getSpotlightClientTools(scopeA);
+
+    // 1. App A CANNOT see or click App B's tab!
+    const crossRes = await regA.execute("ep_switch_tab", {
+      label: "外部应用独占标签",
+    });
+    expect(crossRes).toMatchObject({ ok: false });
+    expect(appBTabClicked).toBe(0);
+
+    // 2. Duplicate "详情" tabs in App A trigger disambiguation instead of blind first-match click!
+    const ambigRes = (await regA.execute("ep_switch_tab", {
+      label: "详情",
+    })) as {
+      ok: boolean;
+      ambiguous?: boolean;
+      candidates?: Array<{ index: number; context: string }>;
+    };
+    expect(ambigRes.ok).toBe(false);
+    expect(ambigRes.ambiguous).toBe(true);
+    expect(ambigRes.candidates).toEqual([
+      { index: 0, label: "详情", context: "#overview-card" },
+      { index: 1, label: "详情", context: "#progress-card" },
+    ]);
+    expect(appATab0Clicked).toBe(0);
+    expect(appATab1Clicked).toBe(0);
+
+    // 3. Passing index=1 selects the exact #progress-card tab!
+    const exactRes = await regA.execute("ep_switch_tab", {
+      label: "详情",
+      index: 1,
+    });
+    expect(exactRes).toMatchObject({ ok: true, switchedTo: "详情" });
+    expect(appATab0Clicked).toBe(0);
+    expect(appATab1Clicked).toBe(1);
+
+    appA.unmount();
+    appB.unmount();
   });
 
   it("Acceptance #11 (Element Plus L1 adapter): inspects tables/tabs, switches tabs, fills filters, and blocks danger/submit buttons by default", async () => {

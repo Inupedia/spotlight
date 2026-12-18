@@ -252,9 +252,15 @@ export interface RunManagerOptions {
    */
   enforceServerApprovals?: boolean;
   /**
-   * When true, reject any runtime `activeTools` entry not declared in the build/session
-   * `clientToolManifest`. Defaults to `false` (manifest tools are still strictly protected
-   * against risk/confirmation downgrade).
+   * Optional server-owned trusted ClientToolManifestV1 (overrides `project.trustedToolManifest`).
+   * When present, client-submitted manifests cannot introduce unpinned tools or alter safety metadata,
+   * and `enforceTrustedManifest` defaults to `true`.
+   */
+  trustedToolManifest?: RunContext["request"]["clientToolManifest"];
+  /**
+   * When true, reject any runtime `activeTools` entry not declared in the trusted manifest
+   * (including rejecting all dynamic tools when the trusted manifest is empty).
+   * Defaults to `true` when a server-pinned `trustedToolManifest` is configured, else `false`.
    */
   enforceTrustedManifest?: boolean;
 }
@@ -409,6 +415,24 @@ export class RunManager {
     };
   }
 
+  getTrustedToolManifest(): RunContext["request"]["clientToolManifest"] | undefined {
+    return (
+      this.options.trustedToolManifest ??
+      this.options.project.trustedToolManifest
+    );
+  }
+
+  isTrustedManifestEnforced(): boolean {
+    return (
+      this.options.enforceTrustedManifest ??
+      Boolean(this.getTrustedToolManifest())
+    );
+  }
+
+  isServerApprovalsEnforced(): boolean {
+    return this.options.enforceServerApprovals !== false;
+  }
+
   async checkReadiness(signal?: AbortSignal): Promise<{
     ok: boolean;
     checks: {
@@ -489,13 +513,25 @@ export class RunManager {
     );
     const startEvent = projector.startEvent();
 
-    const manifestTools = request.clientToolManifest?.tools ?? [];
-    if (manifestTools.length > 0) {
-      assertRegisterableClientTools(manifestTools);
+    const serverPinnedManifest = this.getTrustedToolManifest();
+    const enforceTrustedManifest = this.isTrustedManifestEnforced();
+    const authoritativeTools = serverPinnedManifest
+      ? serverPinnedManifest.tools
+      : (request.clientToolManifest?.tools ?? []);
+    if (authoritativeTools.length > 0) {
+      assertRegisterableClientTools(authoritativeTools);
     }
     const trustedTools = new Map<string, FrontendToolDescriptorV1>();
-    for (const tool of manifestTools) {
+    for (const tool of authoritativeTools) {
       trustedTools.set(tool.name, tool);
+    }
+
+    if (serverPinnedManifest && request.clientToolManifest?.tools?.length) {
+      resolveTrustedActiveTools({
+        trustedTools,
+        activeTools: request.clientToolManifest.tools,
+        enforceTrustedManifest,
+      });
     }
 
     const knownTools = new Map<string, FrontendToolDescriptorV1>(trustedTools);
@@ -504,16 +540,20 @@ export class RunManager {
       sanitizedInitialActive = resolveTrustedActiveTools({
         trustedTools,
         activeTools: request.activeTools,
-        enforceTrustedManifest: this.options.enforceTrustedManifest === true,
+        enforceTrustedManifest,
       });
       for (const tool of sanitizedInitialActive) {
         knownTools.set(tool.name, tool);
       }
     }
 
-    const sanitizedRequest: RunRequest = sanitizedInitialActive
-      ? { ...request, activeTools: sanitizedInitialActive }
-      : request;
+    const sanitizedRequest: RunRequest = {
+      ...request,
+      ...(serverPinnedManifest
+        ? { clientToolManifest: serverPinnedManifest }
+        : {}),
+      ...(sanitizedInitialActive ? { activeTools: sanitizedInitialActive } : {}),
+    };
 
     const contextChars =
       (sanitizedRequest.userQuestion?.length ?? 0) +
@@ -532,8 +572,8 @@ export class RunManager {
       trustedTools,
       knownTools,
       durableState: this.options.durableState,
-      enforceServerApprovals: this.options.enforceServerApprovals !== false,
-      enforceTrustedManifest: this.options.enforceTrustedManifest === true,
+      enforceServerApprovals: this.isServerApprovalsEnforced(),
+      enforceTrustedManifest,
       hostActionTimeoutMs: this.options.hostActionTimeoutMs ?? 30_000,
       hostActionMaxWaitMs: this.options.hostActionMaxWaitMs ?? 180_000,
       hasActiveSubscribers: () => this.hasActiveSubscribers(run),

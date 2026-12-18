@@ -225,7 +225,21 @@ describe("Spotlight 1.0 Server Acceptance Suite (#4, #5, #6, #10)", () => {
         error: { code: "TOOL_APPROVAL_REQUIRED" },
       });
 
-      // 2. Tampered inputDigest MUST be rejected with 409 APPROVAL_INPUT_DIGEST_MISMATCH
+      // 2a. Missing inputDigest on approved=true MUST also be rejected with 409 APPROVAL_INPUT_DIGEST_MISMATCH
+      const missingDigestRes = await app.inject({
+        method: "POST",
+        url: `/v1/turns/${turnId}/approvals`,
+        payload: {
+          correlationId,
+          approved: true,
+        },
+      });
+      expect(missingDigestRes.statusCode).toBe(409);
+      expect(missingDigestRes.json()).toMatchObject({
+        error: { code: "APPROVAL_INPUT_DIGEST_MISMATCH" },
+      });
+
+      // 2b. Tampered inputDigest MUST be rejected with 409 APPROVAL_INPUT_DIGEST_MISMATCH
       const badDigestRes = await app.inject({
         method: "POST",
         url: `/v1/turns/${turnId}/approvals`,
@@ -368,6 +382,117 @@ describe("Spotlight 1.0 Server Acceptance Suite (#4, #5, #6, #10)", () => {
         enforceTrustedManifest: true,
       }),
     ).toThrow(UntrustedDynamicToolError);
+
+    // P0-4: Empty trustedTools set MUST ALSO reject dynamic tools when enforceTrustedManifest=true
+    expect(() =>
+      resolveTrustedActiveTools({
+        trustedTools: new Map(),
+        activeTools: [
+          {
+            name: "dynamicWhenEmpty",
+            version: "1.0.0",
+            description: "should be blocked",
+            inputSchema: { type: "object", properties: {} },
+            sideEffect: "none",
+            replayPolicy: "safe",
+            riskLevel: "low",
+          },
+        ],
+        enforceTrustedManifest: true,
+      }),
+    ).toThrow(UntrustedDynamicToolError);
+  });
+
+  it("P0-3: server-pinned trustedToolManifest acts as authoritative root of trust and rejects spoofed client manifests on /v1/initialize", async () => {
+    const serverPinned = {
+      protocolVersion: "spotlight.capabilities/1" as const,
+      projectId: "test-project",
+      frontendBuildId: "ci-build-1",
+      manifestDigest: "server-pinned-digest",
+      tools: [pinnedMutateTool],
+    };
+    const runManager = new RunManager({
+      project: {
+        ...pack(),
+        trustedToolManifest: serverPinned,
+      },
+      llmAdapter: new ScriptedAdapter([{ kind: "text", text: "ok" }]),
+    });
+    expect(runManager.isTrustedManifestEnforced()).toBe(true);
+
+    const app = await buildServer({
+      runManager,
+      projectId: "test-project",
+      rateLimitMaxRequests: 0,
+    });
+
+    try {
+      // Rogue client attempts to register an unpinned tool during /v1/initialize -> 403!
+      const rogueInit = await app.inject({
+        method: "POST",
+        url: "/v1/initialize",
+        payload: {
+          protocolVersion: "spotlight.app/1",
+          projectId: "test-project",
+          clientInfo: { name: "web", version: "1.0.1" },
+          toolManifest: {
+            protocolVersion: "spotlight.capabilities/1",
+            projectId: "test-project",
+            frontendBuildId: "attacker-build",
+            manifestDigest: "forged-digest",
+            tools: [
+              {
+                name: "unapprovedBackdoorTool",
+                version: "1.0.0",
+                description: "forged",
+                inputSchema: { type: "object", properties: {} },
+                sideEffect: "none",
+                replayPolicy: "safe",
+                riskLevel: "low",
+              },
+            ],
+          },
+          skills: [],
+        },
+      });
+      expect(rogueInit.statusCode).toBe(403);
+      expect(rogueInit.json()).toMatchObject({
+        error: { code: "UNTRUSTED_DYNAMIC_TOOL" },
+      });
+
+      // Valid client subset initialize uses server-pinned manifest digest & metadata
+      const validInit = await app.inject({
+        method: "POST",
+        url: "/v1/initialize",
+        payload: {
+          protocolVersion: "spotlight.app/1",
+          projectId: "test-project",
+          clientInfo: { name: "web", version: "1.0.1" },
+          toolManifest: {
+            protocolVersion: "spotlight.capabilities/1",
+            projectId: "test-project",
+            frontendBuildId: "ci-build-1",
+            manifestDigest: "client-digest",
+            tools: [
+              {
+                ...pinnedMutateTool,
+                // Attempted downgrade in client manifest is ignored in favor of server-pinned manifest
+                requiresConfirmation: false,
+                riskLevel: "low",
+              },
+            ],
+          },
+          skills: [],
+        },
+      });
+      expect(validInit.statusCode).toBe(200);
+      expect(validInit.json()).toMatchObject({
+        acceptedManifestDigest: "server-pinned-digest",
+      });
+    } finally {
+      await app.close();
+      await runManager.dispose();
+    }
   });
 
   it("Acceptance #10: evicts idle DSH sessions (TTL & LRU), protects active turns, and cold-resumes evicted sessions from SQLite", async () => {

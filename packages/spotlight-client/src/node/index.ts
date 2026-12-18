@@ -34,9 +34,14 @@ export {
 } from "./capabilities/validateCapabilities.js";
 export {
   scanProjectCapabilities,
+  generateProjectBindings,
+  verifyProjectIntegration,
   generateIntegrationCostReport,
   formatIntegrationCostReportMarkdown,
   type CapabilityClassificationLevel,
+  type GenerateIntegrationCostReportOptions,
+  type GenerateProjectBindingsOptions,
+  type GenerateProjectBindingsResult,
   type ProjectCapabilityScanResult,
   type ScanProjectCapabilitiesOptions,
   type ScannedBoundTool,
@@ -46,5 +51,9 @@ export {
   type ScannedL3EngineModule,
   type ScannedRouteCapability,
   type ScannedSpotlightFileTouch,
+  type SpotlightBindingOverride,
+  type SpotlightGitBaselineDiff,
   type SpotlightIntegrationCostReport,
+  type VerifyProjectIntegrationOptions,
+  type VerifyProjectIntegrationResult,
 } from "./scanner/projectScanner.js";

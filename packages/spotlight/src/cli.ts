@@ -4,20 +4,27 @@ import { resolve } from "node:path";
 import {
   formatIntegrationCostReportMarkdown,
   generateIntegrationCostReport,
+  generateProjectBindings,
   scanProjectCapabilities,
+  verifyProjectIntegration,
 } from "@inupedia/spotlight-client/node";
 
 function printHelp(): void {
   console.log(`Usage: spotlight <command> [projectDir] [options]
 
 Commands:
-  scan [projectDir]    Statically scan L0 routes, L1 Element Plus UI, L2/GATED candidates, and L3 GIS/3D engines
-  report [projectDir]  Generate the 11-metric Spotlight 1.0 Integration Cost & Capability Audit Report
+  scan [projectDir]      Statically scan L0 routes, L1 Element Plus UI, L2/GATED candidates, and L3 GIS/3D engines
+  generate [projectDir]  Auto-generate safe L2 read/query bindings into spotlight.generated.ts (GATED mutations blocked)
+  verify [projectDir]    Verify integration safety gates (0 unconfirmed mutate tools, optional zero-business-diff budget)
+  report [projectDir]    Generate the 11-metric Spotlight 1.0 Integration Cost & Capability Audit Report
 
 Options:
-  --json               Output structured JSON instead of Markdown / summary text
-  --out <file>         Write output to file (e.g. INTEGRATION_REPORT.md)
-  -h, --help           Show this help message
+  --base <git-ref>       Compare against a Git baseline commit/branch (authoritative business file & LOC diff)
+  --exclude <a,b,c>      Additional comma-separated path/symbol patterns to exclude during \`generate\`
+  --zero-business-diff   Fail \`verify\` if any business source file was modified relative to \`--base\` (or AST)
+  --json                 Output structured JSON instead of Markdown / summary text
+  --out <file>           Write output to file (defaults to spotlight.generated.ts for \`generate\`)
+  -h, --help             Show this help message
 `);
 }
 
@@ -26,6 +33,9 @@ function parseCliArgs(argv: string[]): {
   projectDir: string;
   json: boolean;
   outFile: string | null;
+  gitBase: string | null;
+  exclude: string[];
+  zeroBusinessDiff: boolean;
   help: boolean;
 } {
   let command: string | null = null;
@@ -33,6 +43,9 @@ function parseCliArgs(argv: string[]): {
   let dirAssigned = false;
   let json = false;
   let outFile: string | null = null;
+  let gitBase: string | null = null;
+  const exclude: string[] = [];
+  let zeroBusinessDiff = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -42,10 +55,29 @@ function parseCliArgs(argv: string[]): {
       help = true;
     } else if (arg === "--json") {
       json = true;
+    } else if (arg === "--zero-business-diff") {
+      zeroBusinessDiff = true;
+    } else if (arg === "--base") {
+      const next = argv[i + 1];
+      if (next) {
+        gitBase = next;
+        i += 1;
+      }
+    } else if (arg === "--exclude") {
+      const next = argv[i + 1];
+      if (next) {
+        exclude.push(
+          ...next
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        );
+        i += 1;
+      }
     } else if (arg === "--out" || arg === "-o") {
       const next = argv[i + 1];
       if (next) {
-        outFile = resolve(process.cwd(), next);
+        outFile = next;
         i += 1;
       }
     } else if (!arg.startsWith("-")) {
@@ -58,7 +90,16 @@ function parseCliArgs(argv: string[]): {
     }
   }
 
-  return { command, projectDir, json, outFile, help };
+  return {
+    command,
+    projectDir,
+    json,
+    outFile,
+    gitBase,
+    exclude,
+    zeroBusinessDiff,
+    help,
+  };
 }
 
 function formatScanSummary(
@@ -94,24 +135,73 @@ export function runSpotlightCli(argv = process.argv.slice(2)): number {
       ? `${JSON.stringify(scan, null, 2)}\n`
       : `${formatScanSummary(scan)}\n`;
     if (parsed.outFile) {
-      writeFileSync(parsed.outFile, output, "utf8");
-      console.log(`Wrote scan output to ${parsed.outFile}`);
+      const target = resolve(process.cwd(), parsed.outFile);
+      writeFileSync(target, output, "utf8");
+      console.log(`Wrote scan output to ${target}`);
     } else {
       process.stdout.write(output);
     }
     return 0;
   }
 
+  if (parsed.command === "generate") {
+    const relOut = parsed.outFile ?? "spotlight.generated.ts";
+    const target = resolve(parsed.projectDir, relOut);
+    const result = generateProjectBindings({
+      projectRoot: parsed.projectDir,
+      outFile: target,
+      exclude: parsed.exclude,
+    });
+    writeFileSync(target, result.code, "utf8");
+    if (parsed.json) {
+      process.stdout.write(
+        `${JSON.stringify({ outFile: target, ...result }, null, 2)}\n`,
+      );
+    } else {
+      console.log(
+        `Generated ${result.generatedTools.length} safe L2 binding(s) -> ${target} (blocked ${result.blockedGated.length} GATED mutation(s), excluded ${result.skippedExcluded.length} sensitive candidate(s))`,
+      );
+    }
+    return 0;
+  }
+
+  if (parsed.command === "verify") {
+    const verification = verifyProjectIntegration({
+      projectRoot: parsed.projectDir,
+      ...(parsed.gitBase ? { gitBase: parsed.gitBase } : {}),
+      ...(parsed.zeroBusinessDiff ? { maxModifiedBusinessFiles: 0 } : {}),
+    });
+    if (parsed.json) {
+      process.stdout.write(`${JSON.stringify(verification, null, 2)}\n`);
+    } else {
+      for (const warn of verification.warnings) {
+        console.warn(`[WARN] ${warn}`);
+      }
+      if (!verification.ok) {
+        for (const err of verification.errors) {
+          console.error(`[FAIL] ${err}`);
+        }
+      } else {
+        console.log(
+          `[PASS] Spotlight integration verified (${verification.report.metrics.registeredToolsTotal} tool(s), ${verification.report.metrics.modifiedBusinessFilesCount} business file(s) modified).`,
+        );
+      }
+    }
+    return verification.ok ? 0 : 1;
+  }
+
   if (parsed.command === "report") {
     const report = generateIntegrationCostReport({
       projectRoot: parsed.projectDir,
+      ...(parsed.gitBase ? { gitBase: parsed.gitBase } : {}),
     });
     const output = parsed.json
       ? `${JSON.stringify(report, null, 2)}\n`
       : `${formatIntegrationCostReportMarkdown(report)}\n`;
     if (parsed.outFile) {
-      writeFileSync(parsed.outFile, output, "utf8");
-      console.log(`Wrote integration cost report to ${parsed.outFile}`);
+      const target = resolve(process.cwd(), parsed.outFile);
+      writeFileSync(target, output, "utf8");
+      console.log(`Wrote integration cost report to ${target}`);
     } else {
       process.stdout.write(output);
     }
