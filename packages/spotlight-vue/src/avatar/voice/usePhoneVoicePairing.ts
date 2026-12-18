@@ -1,5 +1,4 @@
 import { computed, onUnmounted, ref } from "vue";
-import { renderSVG } from "uqr";
 import { getSpotlightHttp } from "../../plugin.js";
 import { getSpotlightJson, postSpotlightJson } from "../../remote/serverJson.js";
 import {
@@ -98,10 +97,10 @@ export function usePhoneVoicePairing(options: {
     await options.onUtterance(clean);
   }
 
-  function renderPairQr() {
+  async function renderPairQr() {
     if (!token.value) return;
     const http = safeSpotlightHttp();
-    pairUrl.value = voiceRemotePageUrl(
+    const targetUrl = voiceRemotePageUrl(
       token.value,
       window.location,
       remotePagePath.value
@@ -111,13 +110,19 @@ export function usePhoneVoicePairing(options: {
           }
         : undefined,
     );
-    qrSvg.value = renderSVG(pairUrl.value, {
-      border: 2,
-      ecc: "M",
-      pixelSize: 4,
-      blackColor: "#0f172a",
-      whiteColor: "#ffffff",
-    });
+    pairUrl.value = targetUrl;
+    try {
+      const { renderSVG } = await import("uqr");
+      qrSvg.value = renderSVG(targetUrl, {
+        border: 2,
+        ecc: "M",
+        pixelSize: 4,
+        blackColor: "#0f172a",
+        whiteColor: "#ffffff",
+      });
+    } catch {
+      qrSvg.value = "";
+    }
   }
 
   function startSseForToken(activeToken: string) {

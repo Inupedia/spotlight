@@ -33,11 +33,14 @@ export {
   type ValidateSpotlightCapabilitiesResult,
 } from "./capabilities/validateCapabilities.js";
 export {
+  analyzeFunctionRisk,
+  discoverVirtualAutoCatalog,
   scanProjectCapabilities,
   generateProjectBindings,
   verifyProjectIntegration,
   generateIntegrationCostReport,
   formatIntegrationCostReportMarkdown,
+  type CandidateRiskCategory,
   type CapabilityClassificationLevel,
   type GenerateIntegrationCostReportOptions,
   type GenerateProjectBindingsOptions,
@@ -56,4 +59,5 @@ export {
   type SpotlightIntegrationCostReport,
   type VerifyProjectIntegrationOptions,
   type VerifyProjectIntegrationResult,
+  type VirtualAutoCatalogEntry,
 } from "./scanner/projectScanner.js";

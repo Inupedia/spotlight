@@ -1,5 +1,5 @@
-import { Application, Assets } from "pixi.js";
-import { Spine } from "@pixi-spine/all-3.8";
+import type { Application } from "pixi.js";
+import type { Spine } from "@pixi-spine/all-3.8";
 import {
   MOUTH_SLOT,
   buildWavEnvelope,
@@ -32,6 +32,48 @@ function clearHelloResetTimer(): void {
   if (helloResetTimer == null) return;
   window.clearTimeout(helloResetTimer);
   helloResetTimer = null;
+}
+
+interface PixiSpineEngine {
+  Application: new (options: Record<string, unknown>) => Application;
+  Assets: {
+    load(url: string): Promise<{ spineData: unknown }>;
+    reset(): Promise<void> | void;
+  };
+  Spine: new (spineData: any) => Spine;
+}
+
+let cachedEngine: PixiSpineEngine | null = null;
+let customEngineLoader: (() => Promise<PixiSpineEngine>) | null = null;
+
+export function registerSpineAvatarEngine(
+  loader: () => Promise<PixiSpineEngine>,
+): void {
+  customEngineLoader = loader;
+}
+
+async function resolvePixiSpineEngine(): Promise<PixiSpineEngine | null> {
+  if (cachedEngine) return cachedEngine;
+  try {
+    if (customEngineLoader) {
+      cachedEngine = await customEngineLoader();
+      return cachedEngine;
+    }
+    const pixiSpecifier = "pixi.js";
+    const spineSpecifier = "@pixi-spine/all-3.8";
+    const [pixiMod, spineMod] = await Promise.all([
+      import(/* @vite-ignore */ pixiSpecifier),
+      import(/* @vite-ignore */ spineSpecifier),
+    ]);
+    cachedEngine = {
+      Application: pixiMod.Application,
+      Assets: pixiMod.Assets,
+      Spine: spineMod.Spine,
+    };
+    return cachedEngine;
+  } catch {
+    return null;
+  }
 }
 
 let app: Application | null = null;
@@ -166,15 +208,20 @@ export async function startSpineAvatar(): Promise<void> {
   hostEl = document.getElementById("live2d-container");
   if (!hostEl || app) return;
 
-  app = new Application({
+  const engine = await resolvePixiSpineEngine();
+  if (!engine || !hostEl || app) return;
+
+  app = new engine.Application({
     backgroundAlpha: 0,
     antialias: true,
     resizeTo: hostEl,
   });
   hostEl.appendChild(app.view as HTMLCanvasElement);
 
-  const resource = await Assets.load(resolveAvatarSkeletonUrl(runtimeAvatarConfig));
-  spine = new Spine(resource.spineData);
+  const resource = await engine.Assets.load(
+    resolveAvatarSkeletonUrl(runtimeAvatarConfig),
+  );
+  spine = new engine.Spine(resource.spineData);
   spine.autoUpdate = true;
   wrapSpineUpdate();
   app.stage.addChild(spine as never);
@@ -208,7 +255,7 @@ export function stopSpineAvatar(): void {
   }
 
   hostEl = null;
-  void Assets.reset();
+  void cachedEngine?.Assets.reset();
 }
 
 /** 将口型与 TTS 播放时钟绑定（Web Audio 的 currentTime） */

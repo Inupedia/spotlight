@@ -5,14 +5,19 @@ import { createPinia, setActivePinia } from "pinia";
 import { clearAutoDiscoveredToolsForTests } from "@inupedia/spotlight-client";
 import {
   SPOTLIGHT_SCOPE_KEY,
+  avatarPlugin,
   createSpotlight,
   elementPlusAdapter,
   getSpotlightClientTools,
+  getSpotlightConfig,
   isGatedElementPlusButton,
+  renderSpotlightMarkdownHtml,
+  resolveSpotlightUiMode,
   useSpotlight,
   useSpotlightContext,
   useSpotlightReady,
   useSpotlightStore,
+  voicePlugin,
   type SpotlightRouterLike,
   type SpotlightScope,
 } from "../src/index.js";
@@ -605,6 +610,126 @@ describe("Spotlight 1.0 Vue Acceptance Suite (#3-UI, #7, #8, #9, #11-ElementPlus
       (container.querySelector("#filter-input") as HTMLInputElement).value,
     ).toBe("二郎山");
     expect(deleteClicked).toBe(false);
+
+    app.unmount();
+  });
+
+  it("1.1 Zero-Config Lite Mode, Auto-Pinia, Plugins & Safe Table Row Actions: mounts without Pinia/config and operates el-table rows fail-closed", async () => {
+    setActivePinia(undefined);
+    expect(
+      resolveSpotlightUiMode({
+        projectId: "demo",
+        serverUrl: "/spotlight-api",
+      }),
+    ).toBe("lite");
+    expect(
+      resolveSpotlightUiMode({
+        projectId: "demo",
+        serverUrl: "/spotlight-api",
+        mode: "headless",
+      }),
+    ).toBe("headless");
+    const pluginTarget: Parameters<typeof createSpotlight>[0] = {};
+    voicePlugin().apply(pluginTarget);
+    avatarPlugin({ deckKicker: "RESERVOIR" }).apply(pluginTarget);
+    expect(pluginTarget.mode).toBe("full");
+    expect(pluginTarget.avatarEnabled).toBe(true);
+    expect(pluginTarget.voice?.enabled).toBe(true);
+
+    const html = renderSpotlightMarkdownHtml(
+      "### 水位统计\n<script>alert(1)</script>\n| 站点 | 水位 |\n| --- | --- |\n| 二郎山 | **128.5m** |",
+    );
+    expect(html).toContain("<h3>水位统计</h3>");
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("<table>");
+    expect(html).toContain("<strong>128.5m</strong>");
+
+    let locatedRowId = "";
+    let deletedRowId = "";
+    const rows = [
+      { id: "r1", name: "二郎山1号支洞", status: "施工中" },
+      { id: "r2", name: "二郎山2号支洞", status: "完工" },
+    ];
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+
+    const App = defineComponent({
+      setup() {
+        return () =>
+          h("div", { class: "el-table" }, [
+            h("thead", [
+              h("tr", [h("th", "标段"), h("th", "状态"), h("th", "操作")]),
+            ]),
+            h("div", { class: "el-table__body-wrapper" }, [
+              h(
+                "tbody",
+                rows.map((row) =>
+                  h("tr", { class: "el-table__row", key: row.id }, [
+                    h("td", row.name),
+                    h("td", row.status),
+                    h("td", [
+                      h(
+                        "button",
+                        {
+                          class: "el-button",
+                          onClick: () => {
+                            locatedRowId = row.id;
+                          },
+                        },
+                        "定位",
+                      ),
+                      h(
+                        "button",
+                        {
+                          class: "el-button el-button--danger",
+                          onClick: () => {
+                            deletedRowId = row.id;
+                          },
+                        },
+                        "删除",
+                      ),
+                    ]),
+                  ]),
+                ),
+              ),
+            ]),
+          ]);
+      },
+    });
+
+    // Note: NO createPinia(), NO projectId, NO serverUrl, NO manual elementPlusAdapter()!
+    const spotlight = createSpotlight({ mode: "headless" });
+    const app = createApp(App);
+    app.use(spotlight);
+    app.mount(container);
+
+    const cfg = getSpotlightConfig(spotlight.scope);
+    expect(cfg.serverUrl).toBe("/spotlight-api");
+    expect(cfg.projectId).toBeTruthy();
+
+    const reg = getSpotlightClientTools(spotlight.scope);
+    const ambig = await reg.execute("ep_table_row_action", {
+      rowMatch: "二郎山",
+      actionLabel: "定位",
+    });
+    expect(ambig).toMatchObject({ ok: false, ambiguous: true });
+
+    const okLocate = await reg.execute("ep_table_row_action", {
+      rowMatch: "二郎山",
+      actionLabel: "定位",
+      rowIndex: 1,
+    });
+    expect(okLocate).toMatchObject({ ok: true, clickedAction: "定位" });
+    expect(locatedRowId).toBe("r2");
+
+    const blockedDel = await reg.execute("ep_table_row_action", {
+      rowMatch: "二郎山1号支洞",
+      actionLabel: "删除",
+    });
+    expect(blockedDel).toMatchObject({ ok: false, blockedGated: true });
+    expect(deletedRowId).toBe("");
 
     app.unmount();
   });

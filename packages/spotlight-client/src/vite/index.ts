@@ -1,7 +1,8 @@
 export {
   default,
-  default as spotlightClientTools,
-  default as spotlightVitePlugin,
+  spotlight,
+  spotlightClientTools,
+  spotlightClientTools as spotlightVitePlugin,
   transformSpotlightClientTools,
   type SpotlightClientToolsOptions,
 } from "./spotlightClientTools.js";

@@ -13,15 +13,20 @@ export interface ElementPlusAuthorizedAction {
 export interface ElementPlusAdapterOptions {
   /** Allow setting non-password filter/search input fields (`el-input`). Defaults to `true`. */
   allowFormFill?: boolean;
+  /** Allow triggering safe non-gated read/navigation row buttons inside `<el-table>` (`查看详情`/`定位`/`预览`). Defaults to `true`. */
+  allowSafeTableRowActions?: boolean;
   /** Max preview rows returned from visible `<el-table>` inspection. Defaults to `8`. */
   maxTablePreviewRows?: number;
   /**
    * Explicit allowlist of `<el-button>` actions Spotlight is permitted to click.
-   * By default (`[]`), NO `<el-button>` business action can be clicked automatically
-   * (`未授权业务操作 = 0`), while safe UI navigation (`el-tabs`, `el-dialog` close,
-   * `el-table` read inspection, filter inputs) works out of the box with zero business edits.
+   * By default (`[]`), NO gated/mutating `<el-button>` business action can be clicked
+   * automatically (`未授权写入操作 = 0`), while safe UI navigation (`el-tabs`, `el-dialog`
+   * close, `el-table` read inspection & safe row view/locate actions, filter inputs)
+   * works out of the box with zero `.vue` file edits.
    */
   allowActions?: ElementPlusAuthorizedAction[];
+  /** Marker set when auto-attached by `createSpotlight()` zero-config defaults. */
+  onlyWhenPresent?: boolean;
   /** Optional root CSS selector scoping inspection (defaults to the current Vue app's mounted root container). */
   rootSelector?: string;
   /** Internal/standalone fallback root container when `rootSelector` is not provided. */
@@ -101,7 +106,15 @@ export function isGatedElementPlusButton(btn: Element): boolean {
   ) {
     return true;
   }
-  if ((btn as HTMLButtonElement).type === "submit") {
+  const explicitType = (
+    btn.getAttribute("type") ??
+    btn.getAttribute("native-type") ??
+    ""
+  ).toLowerCase();
+  if (
+    explicitType === "submit" ||
+    (Boolean(btn.closest("form")) && (btn as HTMLButtonElement).type === "submit")
+  ) {
     return true;
   }
   return GATED_BUTTON_PATTERN.test(label);
@@ -117,6 +130,10 @@ export function inspectElementPlusDom(
     columns: string[];
     rowCount: number;
     previewRows: string[][];
+    rowActions: {
+      safeUi: string[];
+      gated: string[];
+    };
   }>;
   buttons: {
     safeUi: string[];
@@ -216,10 +233,28 @@ export function inspectElementPlusDom(
           cleanText(td.textContent).slice(0, 120),
         ),
       );
+      const rowSafeActions = new Set<string>();
+      const rowGatedActions = new Set<string>();
+      for (const tr of bodyRows.slice(0, maxRows)) {
+        for (const btn of tr.querySelectorAll(".el-button, .el-link")) {
+          if (!isElementVisible(btn)) continue;
+          const lbl = cleanText(btn.textContent);
+          if (!lbl) continue;
+          if (!authorizedLabels.has(lbl) && isGatedElementPlusButton(btn)) {
+            rowGatedActions.add(lbl);
+          } else {
+            rowSafeActions.add(lbl);
+          }
+        }
+      }
       return {
         columns,
         rowCount: bodyRows.length,
         previewRows,
+        rowActions: {
+          safeUi: [...rowSafeActions],
+          gated: [...rowGatedActions],
+        },
       };
     });
 
@@ -567,6 +602,144 @@ export function elementPlusAdapter(
               inputEl.dispatchEvent(new Event("input", { bubbles: true }));
               inputEl.dispatchEvent(new Event("change", { bubbles: true }));
               return { ok: true, field: targetField, value: nextVal };
+            },
+          }),
+        );
+      }
+
+      if (options.allowSafeTableRowActions !== false) {
+        const authorizedLabels = new Set(
+          (options.allowActions ?? []).map((a) => cleanText(a.label)).filter(Boolean),
+        );
+        tools.push(
+          defineTool({
+            name: "ep_table_row_action",
+            description:
+              "按行文本匹配当前页面 Element Plus 表格（el-table）的数据行，并触发该行内的安全只读/定位按钮（如「查看详情」「定位」「预览」）；删除/修改/提交/审批等高风险操作会被默认拦截。多行匹配时可通过 rowIndex 消歧。",
+            tier: "navigate",
+            sideEffect: "ui",
+            replayPolicy: "safe",
+            riskLevel: "low",
+            deferLoading: true,
+            schema: {
+              input: {
+                type: "object",
+                properties: {
+                  rowMatch: {
+                    type: "string",
+                    description: "用于匹配目标数据行的关键单元格文本（如项目名称、编号）",
+                  },
+                  actionLabel: {
+                    type: "string",
+                    description: "该行操作列中的按钮名称（如「查看详情」「定位」）",
+                  },
+                  rowIndex: {
+                    type: "integer",
+                    description: "可选：当存在多行同时匹配 rowMatch 时指定候选行序号（从 0 开始）",
+                  },
+                },
+                required: ["rowMatch", "actionLabel"],
+                additionalProperties: false,
+              },
+            },
+            handler: async (input: {
+              rowMatch: string;
+              actionLabel: string;
+              rowIndex?: number;
+            }) => {
+              const root = getScopedRoot();
+              const rowQuery = cleanText(input?.rowMatch);
+              const actionTarget = cleanText(input?.actionLabel);
+              if (!root || !rowQuery || !actionTarget) {
+                return { ok: false, error: "rowMatch 与 actionLabel 不能为空" };
+              }
+              const allRows = [
+                ...root.querySelectorAll(
+                  ".el-table .el-table__body-wrapper tbody tr, .el-table tbody tr.el-table__row",
+                ),
+              ].filter((tr) => !isInsideSpotlightUi(tr) && isElementVisible(tr));
+
+              const matchedRows = allRows.filter((tr) =>
+                cleanText(tr.textContent).includes(rowQuery),
+              );
+              if (matchedRows.length === 0) {
+                return {
+                  ok: false,
+                  error: `未在当前表格中找到包含「${rowQuery}」的数据行`,
+                };
+              }
+              if (matchedRows.length > 1 && input.rowIndex === undefined) {
+                return {
+                  ok: false,
+                  ambiguous: true,
+                  error: `找到 ${matchedRows.length} 行匹配「${rowQuery}」，请通过 rowIndex 指定具体行`,
+                  candidates: matchedRows.map((tr, idx) => ({
+                    rowIndex: idx,
+                    cells: [...tr.querySelectorAll("td")]
+                      .map((td) => cleanText(td.textContent).slice(0, 80))
+                      .filter(Boolean),
+                  })),
+                };
+              }
+              const targetRow =
+                input.rowIndex !== undefined
+                  ? matchedRows[input.rowIndex]
+                  : matchedRows[0];
+              if (!targetRow) {
+                return {
+                  ok: false,
+                  error: `无效的表格候选行序号 rowIndex=${String(input.rowIndex)}`,
+                };
+              }
+
+              const rowButtons = [
+                ...targetRow.querySelectorAll(".el-button, .el-link"),
+              ].filter(
+                (btn) =>
+                  isElementVisible(btn) &&
+                  !btn.classList.contains("is-disabled") &&
+                  !(btn as HTMLButtonElement).disabled,
+              );
+              const exactBtn = rowButtons.find(
+                (btn) => cleanText(btn.textContent) === actionTarget,
+              );
+              const chosenBtn =
+                exactBtn ??
+                rowButtons.find((btn) =>
+                  cleanText(btn.textContent).includes(actionTarget),
+                );
+              if (!chosenBtn || !(chosenBtn instanceof HTMLElement)) {
+                return {
+                  ok: false,
+                  error: `目标行中未找到可用操作「${actionTarget}」`,
+                  availableRowActions: rowButtons
+                    .map((b) => cleanText(b.textContent))
+                    .filter(Boolean),
+                };
+              }
+
+              const btnLabel = cleanText(chosenBtn.textContent);
+              if (
+                !authorizedLabels.has(btnLabel) &&
+                isGatedElementPlusButton(chosenBtn)
+              ) {
+                return {
+                  ok: false,
+                  blockedGated: true,
+                  error: `表格行操作「${btnLabel}」属于受保护的写入或高风险操作，默认禁止自动执行`,
+                };
+              }
+
+              const rowCells = [...targetRow.querySelectorAll("td")]
+                .map((td) => cleanText(td.textContent).slice(0, 80))
+                .filter(Boolean);
+              chosenBtn.click();
+              await scope.waitForReady({ timeoutMs: 3_000 });
+              return {
+                ok: true,
+                clickedAction: btnLabel,
+                rowCells,
+              };
             },
           }),
         );

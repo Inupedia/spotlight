@@ -86,6 +86,9 @@ const imports = [
     id: "@inupedia/spotlight/vue",
     assert(mod) {
       assertExport(mod, "createSpotlight", this.id);
+      assertExport(mod, "voicePlugin", this.id);
+      assertExport(mod, "avatarPlugin", this.id);
+      assertExport(mod, "resolveSpotlightUiMode", this.id);
       assertExport(mod, "useSpotlight", this.id);
       assertExport(mod, "vSpotlight", this.id);
     },
@@ -93,6 +96,7 @@ const imports = [
   {
     id: "@inupedia/spotlight/vite",
     assert(mod) {
+      assertExport(mod, "spotlight", this.id);
       assertExport(mod, "spotlightVitePlugin", this.id);
       assertDefault(mod, this.id);
     },

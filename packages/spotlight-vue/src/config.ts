@@ -84,8 +84,17 @@ export const SPOTLIGHT_CONFIG_KEY = Symbol("spotlight-config");
 import type { SpotlightAvatarConfig } from "./avatar/config.js";
 import type { SpotlightVoiceConfig } from "@inupedia/spotlight-protocol";
 
+export type SpotlightUiMode = "lite" | "full" | "headless";
+
 export type SpotlightVueUiOptions = {
-  /** Mount command panel + thinking UI (default: true). */
+  /**
+   * UI runtime footprint mode:
+   * - `"lite"` (default): command bar, shortcuts, execution/approval/question HUD (<50 KB gzip; zero voice/Live2D/QR overhead).
+   * - `"full"`: full assistant shell including voice STT/TTS, phone QR pairing, and optional Live2D/Spine digital human.
+   * - `"headless"`: capability registry, context, router sync, and protocol client with zero mounted UI.
+   */
+  mode?: SpotlightUiMode;
+  /** Mount command panel + thinking UI (default: true; `false` is equivalent to `mode: "headless"`). */
   enabled?: boolean;
   /** Enable digital-human overlay, ⌘/Ctrl+L, and answer TTS (default: false). */
   avatarEnabled?: boolean;

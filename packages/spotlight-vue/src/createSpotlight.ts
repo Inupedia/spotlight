@@ -12,7 +12,13 @@ import type {
   SpotlightVoiceConfig,
 } from "@inupedia/spotlight-protocol";
 import type { SpotlightAvatarConfig } from "./avatar/config.js";
-import type { SpotlightConfig, SpotlightQuickPanelActions } from "./config.js";
+import { registerSpineAvatarEngine } from "./avatar/spine/spineAvatar.js";
+import { elementPlusAdapter } from "./adapters/elementPlusAdapter.js";
+import type {
+  SpotlightConfig,
+  SpotlightQuickPanelActions,
+  SpotlightUiMode,
+} from "./config.js";
 import { SpotlightVue } from "./plugin.js";
 import type { SpotlightUiPrompts } from "./remote/meta.js";
 import {
@@ -52,21 +58,89 @@ export interface SpotlightRuntimeAdapter {
   setup(context: { app: App; scope: SpotlightScope; router?: SpotlightRouterLike }): (() => void) | void;
 }
 
+declare const __SPOTLIGHT_DEFAULT_PROJECT_ID__: string | undefined;
+declare const __SPOTLIGHT_DEFAULT_BUILD_ID__: string | undefined;
+
+export interface SpotlightFeaturePlugin {
+  readonly name: string;
+  apply(target: CreateSpotlightOptions): void;
+}
+
+/**
+ * Composable voice STT/TTS plugin for `createSpotlight({ plugins: [voicePlugin()] })`.
+ * Automatically upgrades UI mode from `"lite"` to `"full"`.
+ */
+export function voicePlugin(
+  config: SpotlightVoiceConfig = { enabled: true },
+): SpotlightFeaturePlugin {
+  return {
+    name: "spotlight:voice",
+    apply(target) {
+      target.voice = {
+        ...target.voice,
+        ...config,
+        enabled: config.enabled ?? true,
+      };
+      if (!target.mode) {
+        target.mode = "full";
+      }
+    },
+  };
+}
+
+/**
+ * Composable Spine/Live2D digital-human plugin for `createSpotlight({ plugins: [avatarPlugin()] })`.
+ * Automatically upgrades UI mode from `"lite"` to `"full"`.
+ */
+export function avatarPlugin(
+  config: SpotlightAvatarConfig & {
+    engine?: () => Promise<{
+      Application: any;
+      Assets: any;
+      Spine: any;
+    }>;
+  } = {},
+): SpotlightFeaturePlugin {
+  const { engine, ...avatarCfg } = config;
+  return {
+    name: "spotlight:avatar",
+    apply(target) {
+      if (engine) {
+        registerSpineAvatarEngine(engine);
+      }
+      target.avatarEnabled = true;
+      target.avatar = {
+        ...target.avatar,
+        ...avatarCfg,
+      };
+      if (!target.mode) {
+        target.mode = "full";
+      }
+    },
+  };
+}
+
 export interface CreateSpotlightOptions {
-  /** Project identifier matching Spotlight Server's `projectId`. */
-  projectId: string;
-  /** Spotlight Server base URL (e.g. `"/spotlight-api"` or `"http://localhost:8787"`). */
+  /** Project identifier matching Spotlight Server's `projectId` (auto-derived from `package.json#name` or `VITE_SPOTLIGHT_PROJECT_ID` when omitted). */
+  projectId?: string;
+  /** Spotlight Server base URL (defaults to `VITE_SPOTLIGHT_SERVER_URL` or `"/spotlight-api"` when omitted). */
   server?: string;
   /** Alias for `server` (backward compatible with `SpotlightConfig`). */
   serverUrl?: string;
-  /** Optional static API key (for dev / internal proxies). */
+  /** Optional static API key (defaults to `VITE_SPOTLIGHT_API_KEY` when omitted). */
   apiKey?: string;
   /** Optional dynamic bearer JWT / auth token provider. */
   getAuthToken?: () => string | null | undefined | Promise<string | null | undefined>;
-  /** Optional Vue Router 4 instance for L0 zero-code dynamic route discovery & navigation. */
+  /** Optional Vue Router 4 instance for L0 zero-code dynamic route discovery & navigation (auto-detected from `app` if installed prior). */
   router?: SpotlightRouterLike;
-  /** Optional Pinia instance (accepted for symmetry / store initialization order). */
+  /** Optional Pinia instance (auto-detected from `app` or created automatically when omitted). */
   pinia?: unknown;
+  /** UI footprint mode: `"lite"` (default), `"full"`, or `"headless"`. */
+  mode?: SpotlightUiMode;
+  /** Optional feature plugins such as `voicePlugin()` and `avatarPlugin()`. */
+  plugins?: SpotlightFeaturePlugin[];
+  /** Automatically enable detected safe UI library adapters such as `elementPlusAdapter()` (default: `true`). */
+  autoAdapters?: boolean;
   /** Optional initial global tools (merged automatically with `@spotlight` & `useSpotlight` tools). */
   tools?:
     | Record<string, SpotlightActionEntry>
@@ -317,31 +391,72 @@ function installDynamicRouterIntegration(
   };
 }
 
+function readDefaultViteEnv(): Record<string, string | undefined> {
+  try {
+    const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    return metaEnv ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function resolveDefaultProjectId(explicit?: string, env?: Record<string, string | undefined>): string {
+  if (explicit?.trim()) return explicit.trim();
+  if (env?.VITE_SPOTLIGHT_PROJECT_ID?.trim()) return env.VITE_SPOTLIGHT_PROJECT_ID.trim();
+  if (
+    typeof __SPOTLIGHT_DEFAULT_PROJECT_ID__ === "string" &&
+    __SPOTLIGHT_DEFAULT_PROJECT_ID__.trim()
+  ) {
+    return __SPOTLIGHT_DEFAULT_PROJECT_ID__.trim();
+  }
+  return "spotlight-app";
+}
+
+function resolveDefaultBuildId(explicit?: string, env?: Record<string, string | undefined>): string {
+  if (explicit?.trim()) return explicit.trim();
+  if (env?.VITE_BUILD_SHA?.trim()) return env.VITE_BUILD_SHA.trim();
+  if (
+    typeof __SPOTLIGHT_DEFAULT_BUILD_ID__ === "string" &&
+    __SPOTLIGHT_DEFAULT_BUILD_ID__.trim()
+  ) {
+    return __SPOTLIGHT_DEFAULT_BUILD_ID__.trim();
+  }
+  return "development";
+}
+
 /**
- * L0–L3 unified initializer for Spotlight 1.0:
+ * L0–L3 unified zero-config initializer for Spotlight 1.1:
  *
  * ```ts
- * app.use(createSpotlight({
- *   projectId: "my-app",
- *   server: "/spotlight-api",
- *   router,
- * }));
+ * app.use(createSpotlight({ router }));
  * ```
  */
 export function createSpotlight(
-  options: CreateSpotlightOptions,
+  rawOptions: CreateSpotlightOptions = {},
 ): { install(app: any): void; readonly scope: SpotlightScope } {
-  const serverUrl = (options.server ?? options.serverUrl ?? "").trim();
-  if (!serverUrl) {
-    throw new Error(
-      "createSpotlight: `server` (or `serverUrl`) is required, e.g. '/spotlight-api'",
-    );
+  const options: CreateSpotlightOptions = { ...rawOptions };
+  if (Array.isArray(options.plugins)) {
+    for (const plugin of options.plugins) {
+      plugin?.apply(options);
+    }
   }
+
+  const env = readDefaultViteEnv();
+  const projectId = resolveDefaultProjectId(options.projectId, env);
+  const serverUrl = (
+    options.server ??
+    options.serverUrl ??
+    env.VITE_SPOTLIGHT_SERVER_URL ??
+    "/spotlight-api"
+  ).trim();
+  const apiKey =
+    options.apiKey?.trim() || env.VITE_SPOTLIGHT_API_KEY?.trim() || undefined;
+  const frontendBuildId = resolveDefaultBuildId(options.frontendBuildId, env);
 
   const scope =
     options.scope ??
     createSpotlightScope({
-      id: `app-${options.projectId}`,
+      id: `app-${projectId}`,
       includeGlobalAutoDiscovered: options.isolateAutoDiscovered !== true,
     });
 
@@ -362,9 +477,9 @@ export function createSpotlight(
         scope,
         isolateAutoDiscovered: options.isolateAutoDiscovered,
         pageReadyTimeoutMs: options.pageReadyTimeoutMs,
-        projectId: options.projectId,
+        projectId,
         serverUrl,
-        apiKey: options.apiKey,
+        apiKey,
         getAuthToken: normalizedAuthToken,
         tools: resolveStaticTools,
         resources: options.resources,
@@ -373,32 +488,48 @@ export function createSpotlight(
         getUiContext: options.context ?? options.getUiContext,
         getMemorySubjectId: options.getMemorySubjectId,
         approveTool: options.approveTool,
-        frontendBuildId: options.frontendBuildId,
+        frontendBuildId,
         uiPromptsFallback: options.uiPromptsFallback,
         quickPanelActions: options.quickPanelActions,
         getSuggestedQuestions: options.getSuggestedQuestions,
+        mode: options.mode,
         enabled: options.enabled,
         avatarEnabled: options.avatarEnabled,
         avatar: options.avatar,
         voice: options.voice,
       });
 
-      if (options.router) {
+      const resolvedRouter =
+        options.router ??
+        ((app?.config?.globalProperties as Record<string, unknown> | undefined)
+          ?.$router as SpotlightRouterLike | undefined);
+
+      if (resolvedRouter && typeof resolvedRouter.getRoutes === "function") {
         installDynamicRouterIntegration(
-          options.router,
+          resolvedRouter,
           scope,
           options.pageReadyTimeoutMs ?? 5_000,
         );
       }
 
-      if (Array.isArray(options.adapters)) {
-        for (const adapter of options.adapters) {
-          adapter.setup({
-            app: app as App,
-            scope,
-            router: options.router,
-          });
-        }
+      const effectiveAdapters: SpotlightRuntimeAdapter[] = [
+        ...(options.adapters ?? []),
+      ];
+      if (
+        options.autoAdapters !== false &&
+        !effectiveAdapters.some((a) => a.name === "element-plus")
+      ) {
+        effectiveAdapters.push(
+          elementPlusAdapter({ onlyWhenPresent: true }),
+        );
+      }
+
+      for (const adapter of effectiveAdapters) {
+        adapter.setup({
+          app: app as App,
+          scope,
+          router: resolvedRouter,
+        });
       }
     },
   };

@@ -60,7 +60,22 @@
             :title="modelPreference.error || '模型设置'"
             @click="openModelPicker"
           >
-            <Settings2 :size="17" :stroke-width="1.8" aria-hidden="true" />
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M20 7h-9" />
+              <path d="M14 17H5" />
+              <circle cx="17" cy="17" r="3" />
+              <circle cx="7" cy="7" r="3" />
+            </svg>
           </button>
         </div>
       </div>
@@ -321,7 +336,6 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, toRef } from "vue";
-import { Settings2 } from "lucide-vue-next";
 import { storeToRefs } from "pinia";
 import { useSpotlightStore } from "../store/spotlightStore.js";
 import { useSpotlightMemoryPreferenceStore } from "../store/memoryPreferenceStore.js";

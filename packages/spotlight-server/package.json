@@ -1,6 +1,6 @@
 {
   "name": "@inupedia/spotlight-server",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Deployable DeepSeek Harness (DSH) runtime for Inupedia Spotlight",
   "type": "module",
   "license": "MIT",

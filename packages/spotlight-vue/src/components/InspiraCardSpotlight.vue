@@ -1,7 +1,24 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from "vue";
-import { cn } from "@inspira-ui/plugins";
 import { computed, onMounted, ref } from "vue";
+
+function cn(...inputs: unknown[]): string {
+  const classes: string[] = [];
+  const pushVal = (v: unknown) => {
+    if (!v) return;
+    if (typeof v === "string") {
+      if (v.trim()) classes.push(v.trim());
+    } else if (Array.isArray(v)) {
+      for (const item of v) pushVal(item);
+    } else if (typeof v === "object") {
+      for (const [k, active] of Object.entries(v as Record<string, unknown>)) {
+        if (active && k.trim()) classes.push(k.trim());
+      }
+    }
+  };
+  for (const input of inputs) pushVal(input);
+  return classes.join(" ");
+}
 
 const props = withDefaults(
   defineProps<{

@@ -5,7 +5,11 @@ import MagicString from "magic-string";
 import type { Plugin } from "vite";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import {
+  discoverVirtualAutoCatalog,
+  type SpotlightBindingOverride,
+} from "../node/scanner/projectScanner.js";
 
 export interface SpotlightClientToolsOptions {
   include?: string | RegExp;
@@ -14,6 +18,27 @@ export interface SpotlightClientToolsOptions {
   manifestFileName?: string;
   /** Optional path alias map (defaults to resolving `@/` to nearest `src/`). */
   aliases?: Record<string, string>;
+  /**
+   * Automatically discover safe L2 Store & Service read/navigation capabilities
+   * into `virtual:spotlight/catalog` with lazy dynamic `import()` and HMR.
+   * Defaults to `true` in `spotlight()`, and `false` in legacy `spotlightClientTools()`.
+   */
+  autoDiscover?: boolean;
+  /**
+   * Automatically inject `import "virtual:spotlight/catalog"` into the entry file
+   * calling `createSpotlight(...)` so zero manual virtual-module imports are needed.
+   * Defaults to `true` in `spotlight()`, and `false` in legacy `spotlightClientTools()`.
+   */
+  autoInjectCatalog?: boolean;
+  /**
+   * Keep `@spotlight`-annotated `src/**` modules behind lazy dynamic `import()` inside
+   * tool handlers so host route/engine code-splitting is preserved at startup (default: `true`).
+   */
+  lazyModules?: boolean;
+  /** Optional path/symbol exclusion substrings for `autoDiscover`. */
+  exclude?: string[];
+  /** Optional semantic overrides or `confirm: true` GATED promotions for `autoDiscover`. */
+  overrides?: Record<string, SpotlightBindingOverride>;
 }
 
 type JsonSchema = Record<string, unknown>;
@@ -954,6 +979,85 @@ function staticToolOptions(
   return values as Partial<BuildDescriptor>;
 }
 
+function staticObjectLiteralToJson(node: t.Node): unknown {
+  if (
+    t.isStringLiteral(node) ||
+    t.isNumericLiteral(node) ||
+    t.isBooleanLiteral(node)
+  ) {
+    return node.value;
+  }
+  if (t.isNullLiteral(node)) return null;
+  if (t.isArrayExpression(node)) {
+    return node.elements.map((el) => {
+      if (!el || t.isSpreadElement(el)) {
+        throw new Error("dynamic array spread");
+      }
+      return staticObjectLiteralToJson(el);
+    });
+  }
+  if (t.isObjectExpression(node)) {
+    const out: Record<string, unknown> = {};
+    for (const prop of node.properties) {
+      if (!t.isObjectProperty(prop) || prop.computed) {
+        throw new Error("dynamic object property");
+      }
+      const key = t.isIdentifier(prop.key)
+        ? prop.key.name
+        : t.isStringLiteral(prop.key)
+          ? prop.key.value
+          : null;
+      if (!key) throw new Error("unsupported object key");
+      out[key] = staticObjectLiteralToJson(prop.value);
+    }
+    return out;
+  }
+  throw new Error(`dynamic schema expression: ${node.type}`);
+}
+
+function compileStaticParamsSpecToSchema(
+  params?: Record<string, Record<string, unknown>>,
+): JsonSchema {
+  if (!params || Object.keys(params).length === 0) {
+    return { type: "object", properties: {}, additionalProperties: false };
+  }
+  const properties: Record<string, Record<string, unknown>> = {};
+  const required: string[] = [];
+  for (const [key, spec] of Object.entries(params)) {
+    if (!spec || typeof spec !== "object") continue;
+    const node: Record<string, unknown> = {
+      type: typeof spec.type === "string" ? spec.type : "string",
+    };
+    if (typeof spec.description === "string") node.description = spec.description;
+    if (Array.isArray(spec.enum) && spec.enum.length > 0) node.enum = [...spec.enum];
+    if (spec.default !== undefined) node.default = spec.default;
+    if (spec.type === "array" && spec.items && typeof spec.items === "object") {
+      const { required: _req, ...itemRest } = spec.items as Record<string, unknown>;
+      node.items = itemRest;
+    }
+    if (
+      spec.type === "object" &&
+      spec.properties &&
+      typeof spec.properties === "object"
+    ) {
+      const nested = compileStaticParamsSpecToSchema(
+        spec.properties as Record<string, Record<string, unknown>>,
+      );
+      node.properties = nested.properties as Record<string, unknown>;
+      if (nested.required) node.required = nested.required;
+      node.additionalProperties = false;
+    }
+    properties[key] = node;
+    if (spec.required === true) required.push(key);
+  }
+  return {
+    type: "object",
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+    additionalProperties: false,
+  };
+}
+
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
   if (value && typeof value === "object") {
@@ -1756,10 +1860,9 @@ export function transformSpotlightClientTools(
             t.isStringLiteral(descProp.value)
               ? descProp.value.value.trim()
               : toolName;
-          const hasSchema = Boolean(
-            objectProperty(inlineObj, "schema") ||
-              objectProperty(inlineObj, "params"),
-          );
+          const schemaProp = objectProperty(inlineObj, "schema");
+          const paramsProp = objectProperty(inlineObj, "params");
+          const hasSchema = Boolean(schemaProp || paramsProp);
           const handlerProp =
             objectProperty(inlineObj, "handler") ??
             objectProperty(inlineObj, "fn");
@@ -1769,7 +1872,43 @@ export function transformSpotlightClientTools(
             additionalProperties: false,
           };
           let inferredDoc: ParsedSpotlightJsDoc | null = null;
-          if (!hasSchema && handlerProp && t.isObjectProperty(handlerProp)) {
+          if (
+            schemaProp &&
+            t.isObjectProperty(schemaProp) &&
+            t.isObjectExpression(schemaProp.value)
+          ) {
+            const inputProp = objectProperty(schemaProp.value, "input");
+            if (
+              inputProp &&
+              t.isObjectProperty(inputProp) &&
+              t.isObjectExpression(inputProp.value)
+            ) {
+              try {
+                inferredInput = staticObjectLiteralToJson(inputProp.value) as JsonSchema;
+              } catch {
+                // fallback to default empty schema if dynamic
+              }
+            }
+          } else if (
+            paramsProp &&
+            t.isObjectProperty(paramsProp) &&
+            t.isObjectExpression(paramsProp.value)
+          ) {
+            try {
+              const rawParams = staticObjectLiteralToJson(paramsProp.value) as Record<
+                string,
+                Record<string, unknown>
+              >;
+              inferredInput = compileStaticParamsSpecToSchema(rawParams);
+              edits.push({
+                kind: "insert",
+                position: inlineObj.start! + 1,
+                text: `schema:{input:${JSON.stringify(inferredInput)}},`,
+              });
+            } catch {
+              // fallback to runtime paramsSpecToJsonSchema
+            }
+          } else if (!hasSchema && handlerProp && t.isObjectProperty(handlerProp)) {
             if (
               t.isArrowFunctionExpression(handlerProp.value) ||
               t.isFunctionExpression(handlerProp.value)
@@ -2093,7 +2232,12 @@ export function transformSpotlightClientTools(
   return { code: magic.toString(), map: magic.generateMap({ hires: true }) };
 }
 
-function scanSpotlightAnnotatedModules(rootDir: string): string[] {
+interface ScannedAnnotatedModules {
+  configRoots: string[];
+  annotatedSrcFiles: string[];
+}
+
+function scanSpotlightAnnotatedModulesSplit(rootDir: string): ScannedAnnotatedModules {
   const generatedRoots: string[] = [];
   const manualRoots: string[] = [];
   for (const genFile of [
@@ -2118,78 +2262,265 @@ function scanSpotlightAnnotatedModules(rootDir: string): string[] {
   }
   const srcFound: string[] = [];
   const srcDir = join(rootDir, "src");
-  if (!existsSync(srcDir)) {
-    return [...generatedRoots, ...manualRoots];
-  }
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-      } else if (/\.[cm]?tsx?$/u.test(entry.name) && !entry.name.endsWith(".d.ts")) {
-        try {
-          const content = readFileSync(full, "utf8");
-          if (
-            content.includes("@spotlight") ||
-            content.includes("spotlightExpose(") ||
-            content.includes("defineSpotlightBindings(")
-          ) {
-            srcFound.push(full);
+  if (existsSync(srcDir)) {
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (/\.[cm]?tsx?$/u.test(entry.name) && !entry.name.endsWith(".d.ts")) {
+          try {
+            const content = readFileSync(full, "utf8");
+            if (
+              content.includes("@spotlight") ||
+              content.includes("spotlightExpose(") ||
+              content.includes("defineSpotlightBindings(")
+            ) {
+              srcFound.push(full);
+            }
+          } catch {
+            // ignore unreadable file
           }
-        } catch {
-          // ignore unreadable file
         }
       }
-    }
+    };
+    walk(srcDir);
+  }
+  return {
+    configRoots: [...generatedRoots, ...manualRoots],
+    annotatedSrcFiles: [...new Set(srcFound.sort())],
   };
-  walk(srcDir);
-  // Generated bindings load first; manual src modules & root spotlight.config.* load after so overrides win!
-  return Array.from(
-    new Set([...generatedRoots, ...srcFound.sort(), ...manualRoots]),
-  );
 }
 
-const VIRTUAL_MANIFEST_ID = "virtual:spotlight-manifest";
-const RESOLVED_VIRTUAL_MANIFEST_ID = "\0virtual:spotlight-manifest";
+function inferProjectIdFromPackageJson(rootDir: string): string {
+  const pkgPath = join(rootDir, "package.json");
+  if (existsSync(pkgPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+        name?: unknown;
+      };
+      if (typeof parsed.name === "string" && parsed.name.trim()) {
+        const cleaned = parsed.name
+          .trim()
+          .replace(/^@[^/]+\//u, "")
+          .replace(/[^a-zA-Z0-9._-]+/gu, "-");
+        if (cleaned) return cleaned;
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+  const dirBase = basename(rootDir).replace(/[^a-zA-Z0-9._-]+/gu, "-");
+  return dirBase || "spotlight-app";
+}
 
-export default function spotlightClientTools(
+const VIRTUAL_CATALOG_ID = "virtual:spotlight/catalog";
+const VIRTUAL_ACTIONS_ID = "virtual:spotlight/actions";
+const VIRTUAL_RESOURCES_ID = "virtual:spotlight/resources";
+const VIRTUAL_MANIFEST_ID = "virtual:spotlight-manifest";
+
+const RESOLVED_VIRTUAL_CATALOG_ID = "\0virtual:spotlight/catalog";
+const RESOLVED_VIRTUAL_RESOURCES_ID = "\0virtual:spotlight/resources";
+
+export function spotlightClientTools(
   options: SpotlightClientToolsOptions = {},
 ): Plugin {
   const include = options.include ?? "/src/";
+  const autoDiscover = options.autoDiscover ?? false;
+  const autoInjectCatalog = options.autoInjectCatalog ?? false;
+  const lazyModules = options.lazyModules ?? true;
   const descriptors = new Map<string, BuildDescriptor>();
+  const manualDescriptorNames = new Set<string>();
   let productionBuild = false;
   let rootDir = process.cwd();
+
+  const resolveProjectId = () =>
+    options.projectId?.trim() || inferProjectIdFromPackageJson(rootDir);
+  const resolveBuildId = (mode = "development") =>
+    options.frontendBuildId?.trim() ||
+    process.env.VITE_BUILD_SHA?.trim() ||
+    mode;
+
   return {
     name: "spotlight-client-tools",
     enforce: "pre",
+    config(userConfig, env) {
+      const candidateRoot = userConfig.root
+        ? resolve(userConfig.root)
+        : process.cwd();
+      const pid = options.projectId?.trim() || inferProjectIdFromPackageJson(candidateRoot);
+      const bid =
+        options.frontendBuildId?.trim() ||
+        process.env.VITE_BUILD_SHA?.trim() ||
+        env.mode ||
+        "development";
+      const existingDefine = userConfig.define ?? {};
+      return {
+        define: {
+          ...("__SPOTLIGHT_DEFAULT_PROJECT_ID__" in existingDefine
+            ? {}
+            : { __SPOTLIGHT_DEFAULT_PROJECT_ID__: JSON.stringify(pid) }),
+          ...("__SPOTLIGHT_DEFAULT_BUILD_ID__" in existingDefine
+            ? {}
+            : { __SPOTLIGHT_DEFAULT_BUILD_ID__: JSON.stringify(bid) }),
+        },
+      };
+    },
     configResolved(config) {
       rootDir = config.root || process.cwd();
       productionBuild =
         config.command === "build" && config.mode === "production";
     },
     resolveId(id) {
-      if (id === VIRTUAL_MANIFEST_ID) return RESOLVED_VIRTUAL_MANIFEST_ID;
+      if (
+        id === VIRTUAL_CATALOG_ID ||
+        id === VIRTUAL_ACTIONS_ID ||
+        id === VIRTUAL_MANIFEST_ID
+      ) {
+        return RESOLVED_VIRTUAL_CATALOG_ID;
+      }
+      if (id === VIRTUAL_RESOURCES_ID) {
+        return RESOLVED_VIRTUAL_RESOURCES_ID;
+      }
       return null;
     },
     load(id) {
-      if (id !== RESOLVED_VIRTUAL_MANIFEST_ID) return null;
-      const files = scanSpotlightAnnotatedModules(rootDir);
-      const imports = files
-        .map((file) => `import ${JSON.stringify(file)};`)
-        .join("\n");
-      return `${imports}\nimport { getAutoDiscoveredTools } from "@inupedia/spotlight-client";\nexport const spotlightDiscoveredTools = getAutoDiscoveredTools();\nexport default spotlightDiscoveredTools;\n`;
+      if (id === RESOLVED_VIRTUAL_RESOURCES_ID) {
+        return `export const spotlightDiscoveredResources = [];\nexport default spotlightDiscoveredResources;\n`;
+      }
+      if (id !== RESOLVED_VIRTUAL_CATALOG_ID) return null;
+
+      const lines: string[] = [
+        `import { getAutoDiscoveredTools, registerLazyAutoDiscoveredTool, invokeRegisteredAutoDiscoveredTool } from "@inupedia/spotlight-client";`,
+      ];
+
+      // 1. Optional build-time auto-discovered L2 Store & Service catalog (lazy dynamic imports!)
+      if (autoDiscover) {
+        const autoCatalog = discoverVirtualAutoCatalog({
+          projectRoot: rootDir,
+          exclude: options.exclude,
+          overrides: options.overrides,
+        });
+        for (const entry of autoCatalog.entries) {
+          if (!manualDescriptorNames.has(entry.descriptor.name)) {
+            descriptors.set(
+              entry.descriptor.name,
+              entry.descriptor as unknown as BuildDescriptor,
+            );
+          }
+          const callArgs = entry.passRawObject
+            ? `input`
+            : entry.paramNames
+                .map((p) => `(input && typeof input === "object" ? input[${JSON.stringify(p)}] : undefined)`)
+                .join(", ");
+          const targetExpr =
+            entry.sourceKind === "store" && entry.storeExportName
+              ? `mod[${JSON.stringify(entry.storeExportName)}]()[${JSON.stringify(entry.exportName)}](${callArgs})`
+              : `mod[${JSON.stringify(entry.exportName)}](${callArgs})`;
+          lines.push(
+            `registerLazyAutoDiscoveredTool(${JSON.stringify(entry.descriptor)}, async (input) => { const mod = await import(${JSON.stringify(entry.moduleAbsPath)}); return ${targetExpr}; }, { priority: "auto" });`,
+          );
+        }
+      }
+
+      // 2. Annotated `src/**` modules (lazy dynamic imports by default so host route/GIS splitting stays intact!)
+      const { configRoots, annotatedSrcFiles } = scanSpotlightAnnotatedModulesSplit(rootDir);
+      for (const file of annotatedSrcFiles) {
+        if (!lazyModules) {
+          lines.push(`import ${JSON.stringify(file)};`);
+          continue;
+        }
+        let source = "";
+        try {
+          source = readFileSync(file, "utf8");
+        } catch {
+          continue;
+        }
+        const extracted: BuildDescriptor[] = [];
+        transformSpotlightClientTools(
+          source,
+          file,
+          (desc) => {
+            extracted.push(desc);
+          },
+          { aliases: options.aliases },
+        );
+        if (extracted.length === 0) {
+          lines.push(`import ${JSON.stringify(file)};`);
+          continue;
+        }
+        for (const desc of extracted) {
+          manualDescriptorNames.add(desc.name);
+          descriptors.set(desc.name, desc);
+          lines.push(
+            `registerLazyAutoDiscoveredTool(${JSON.stringify(desc)}, async (input, ctx) => { await import(${JSON.stringify(file)}); return invokeRegisteredAutoDiscoveredTool(${JSON.stringify(desc.name)}, input, ctx); }, { priority: "manual" });`,
+          );
+        }
+      }
+
+      // 3. Explicit root `spotlight.generated.*` and `spotlight.config.*` overrides load last so manual overrides win!
+      for (const cfgFile of configRoots) {
+        lines.push(`import ${JSON.stringify(cfgFile)};`);
+      }
+
+      lines.push(
+        `export const spotlightDiscoveredTools = getAutoDiscoveredTools();`,
+        `export default spotlightDiscoveredTools;`,
+      );
+      return `${lines.join("\n")}\n`;
+    },
+    handleHotUpdate(ctx) {
+      const clean = ctx.file.replace(/\\/gu, "/");
+      if (
+        clean.includes("/node_modules/") ||
+        !/\.(?:[cm]?[jt]sx?|vue)$/u.test(clean)
+      ) {
+        return;
+      }
+      const mod = ctx.server.moduleGraph.getModuleById(
+        RESOLVED_VIRTUAL_CATALOG_ID,
+      );
+      if (mod) {
+        ctx.server.moduleGraph.invalidateModule(mod);
+      }
     },
     transform(code, id) {
       if (!shouldInclude(id, include)) return null;
-      return transformSpotlightClientTools(
-        code,
+
+      let workingCode = code;
+      let injectedCatalogImport = false;
+      if (
+        autoInjectCatalog &&
+        /\bcreateSpotlight\s*\(/u.test(workingCode) &&
+        !workingCode.includes(VIRTUAL_CATALOG_ID) &&
+        !workingCode.includes(VIRTUAL_MANIFEST_ID) &&
+        !workingCode.includes(VIRTUAL_ACTIONS_ID)
+      ) {
+        workingCode = `import "${VIRTUAL_CATALOG_ID}";\n${workingCode}`;
+        injectedCatalogImport = true;
+      }
+
+      const transformed = transformSpotlightClientTools(
+        workingCode,
         id,
         (descriptor) => {
+          manualDescriptorNames.add(descriptor.name);
           descriptors.set(descriptor.name, descriptor);
         },
         { aliases: options.aliases },
       );
+
+      if (transformed) return transformed;
+      if (injectedCatalogImport) {
+        const magic = new MagicString(code);
+        magic.prepend(`import "${VIRTUAL_CATALOG_ID}";\n`);
+        return {
+          code: magic.toString(),
+          map: magic.generateMap({ hires: true }),
+        };
+      }
+      return null;
     },
     generateBundle() {
       if (!productionBuild || descriptors.size === 0) return;
@@ -2202,14 +2533,11 @@ export default function spotlightClientTools(
         .map((descriptor) => descriptor.name);
       if (unsupported.length > 0) {
         throw new Error(
-          `spotlightClientTools: "mutate" tier tools must set requiresConfirmation: true: ${unsupported.join(", ")}.`,
+          `spotlight: "mutate" tier tools must set requiresConfirmation: true: ${unsupported.join(", ")}.`,
         );
       }
-      const projectId = options.projectId?.trim() || "spotlight-app";
-      const frontendBuildId =
-        options.frontendBuildId?.trim() ||
-        process.env.VITE_BUILD_SHA?.trim() ||
-        "production";
+      const projectId = resolveProjectId();
+      const frontendBuildId = resolveBuildId("production");
       const unsigned = {
         protocolVersion: "spotlight.capabilities/1" as const,
         projectId,
@@ -2232,3 +2560,19 @@ export default function spotlightClientTools(
     },
   };
 }
+
+/**
+ * Primary zero-config Spotlight 1.1 Vite plugin (`import spotlight from "@inupedia/spotlight/vite"`).
+ * Enables build-time virtual catalog (`virtual:spotlight/catalog`), lazy dynamic `import()` separation,
+ * automatic catalog loading on `createSpotlight(...)`, and dev HMR out of the box.
+ */
+export function spotlight(options: SpotlightClientToolsOptions = {}): Plugin {
+  return spotlightClientTools({
+    autoDiscover: true,
+    autoInjectCatalog: true,
+    lazyModules: true,
+    ...options,
+  });
+}
+
+export default spotlight;

@@ -41,7 +41,7 @@ Spotlight is inspired by **Apple's Spotlight**: start with one universal entry p
 | **GATED** | `confirm: true` on approved mutating bindings | **0** | Built-in interactive approval card + fail-closed client/server `inputDigest` verification |
 | **L3** | `useSpotlightReady()` + GIS/BIM/3D scene tools | Minimal (`1` hook) | Waits for Cesium / Three.js / async layer readiness before post-action `uiContext` snapshots |
 
-## Quick Start (Vue 3 + Vite)
+## Quick Start (3 Steps · Zero Config Files · `Lite` Mode)
 
 ### 1. Install
 
@@ -49,81 +49,61 @@ Spotlight is inspired by **Apple's Spotlight**: start with one universal entry p
 pnpm add @inupedia/spotlight
 ```
 
-### 2. Enable Vite build-time inference (`vite.config.ts`)
+### 2. Add the Vite plugin (`vite.config.ts`)
 
 ```ts
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
-import { spotlightVitePlugin } from "@inupedia/spotlight/vite";
-
-const frontendBuildId = process.env.GIT_SHA ?? "local-dev";
+import spotlight from "@inupedia/spotlight/vite";
 
 export default defineConfig({
-  plugins: [
-    vue(),
-    spotlightVitePlugin({
-      projectId: "my-product",
-      frontendBuildId,
-    }),
-  ],
-  define: {
-    "import.meta.env.VITE_BUILD_SHA": JSON.stringify(frontendBuildId),
-  },
+  plugins: [vue(), spotlight()],
 });
 ```
 
-### 3. Bind existing functions centrally with zero business file edits (`spotlight.config.ts`)
+`spotlight()` automatically derives `projectId` (`package.json#name`), builds an in-memory `virtual:spotlight/catalog` with **HMR** and **5-tier AST side-effect risk filtering**, wraps every discovered Store/Service handler in **lazy dynamic `() => import(...)`** so your route/GIS/BIM code-splitting stays untouched, and emits `dist/spotlight-client-manifest.json` on production builds.
 
-```ts
-import { defineSpotlightBindings } from "@inupedia/spotlight";
-import { queryProjectList, getProjectSummary, archiveProject } from "@/api/project";
-
-export default defineSpotlightBindings({
-  queryProjectList: {
-    description: "按关键词或状态查询项目列表",
-    handler: queryProjectList,
-  },
-  getProjectSummary: {
-    description: "读取项目进度与投资统计概览",
-    handler: getProjectSummary,
-  },
-  archiveProject: {
-    description: "归档指定项目",
-    handler: archiveProject,
-    confirm: true, // Enforces interactive approval + fail-closed server digest check
-  },
-});
-```
-
-### 4. Mount Spotlight (`src/main.ts`)
+### 3. Register with Vue (`src/main.ts`)
 
 ```ts
 import { createApp } from "vue";
-import { createSpotlight, elementPlusAdapter } from "@inupedia/spotlight";
+import { createSpotlight } from "@inupedia/spotlight/vue";
 import "@inupedia/spotlight/style.css";
-import "../spotlight.config";
 import App from "./App.vue";
 import router from "./router";
 
 createApp(App)
   .use(router)
-  .use(
-    createSpotlight({
-      projectId: "my-product",
-      serverUrl: "/spotlight-api",
-      frontendBuildId: import.meta.env.VITE_BUILD_SHA,
-      router,
-      adapters: [elementPlusAdapter()],
-    }),
-  )
+  .use(createSpotlight({ router }))
   .mount("#app");
 ```
 
-### 5. Scan & Audit Integration Cost via CLI
+Done — **0 business files modified, 0 mandatory config files, 0 committed generated files**.
+
+- **Three UI footprint modes**:
+  - `mode: "lite"` *(default)* — Raycast-style command bar (`Cmd/Ctrl + K`), streaming GFM answers, tool progress, `ask_user_question`, and fail-closed approval cards (**`<= 50 KB gzip`**, zero voice/Live2D/QR/editor dependencies).
+  - `mode: "full"` *(or `plugins: [voicePlugin(), avatarPlugin()]`)* — adds push-to-talk STT/TTS, phone QR microphone pairing, and Spine/Live2D digital human.
+  - `mode: "headless"` — pure capability registry, context, router sync, and protocol client for custom UIs.
+- **Optional centralized overrides (`spotlight.config.ts`)**: When you want custom descriptions or want to authorize a `GATED` write action behind fail-closed `confirm: true` approval, add a single root `spotlight.config.ts` using `defineSpotlightBindings({ ... })`.
+
+## SDK Performance & Ergonomics Budget (CI-Enforced)
+
+| Metric | Budget Target |
+| --- | --- |
+| Business source files modified (standard project) | **0** |
+| Handwritten integration LOC (`Quick` mode) | **<= 15 lines** |
+| Mandatory config files (`spotlight.config.ts`) | **0** |
+| Committed generated files (`spotlight.generated.ts`) | **0** |
+| `Lite` mode Spotlight JS footprint | **<= 50 KB gzip** |
+| Main-thread `app.use(createSpotlight())` overhead | **<= 30 ms** |
+| Uninvoked LLM / Voice network requests at boot | **0** |
+| Premature eager loading of lazy GIS / BIM modules | **0** |
+
+### 4. Verify & Audit Integration Cost via CLI
 
 ```bash
-npx spotlight scan
-npx spotlight report --out INTEGRATION_REPORT.md
+npx spotlight verify --zero-business-diff
+npx spotlight report --base <git-ref> --out INTEGRATION_REPORT.md
 ```
 
 ## Architecture & Security Boundaries

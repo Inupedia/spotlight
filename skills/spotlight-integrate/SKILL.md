@@ -1,64 +1,97 @@
 ---
 name: spotlight-integrate
-description: Agentizes an existing frontend with Inupedia Spotlight 1.0 (DSH headless runtime + L0-L3 zero-invasion SDK) by running `spotlight scan`, enabling L0 dynamic router navigation and L1 safe UI adapters, binding L2 domain capabilities centrally in `spotlight.config.ts` (`defineSpotlightBindings`) with zero business file edits by default, registering dynamic catalogs as resources, gating high-risk mutations behind fail-closed `confirm: true` interactive approvals, adding `useSpotlightReady` barriers for GIS/BIM/async engines, and generating the 11-metric `INTEGRATION_REPORT.md` via `spotlight report`. Use when asked to integrate Spotlight, install Spotlight 1.0, expose host capabilities to Spotlight, or agentize an existing frontend.
+description: Agentizes an existing frontend with Inupedia Spotlight 1.1 (Lite zero-config SDK + Vite virtual lazy catalog + DSH headless runtime). Supports three explicit modes and defaults to Quick mode ("帮我接入 Spotlight"): 4 steps, <=15 handwritten lines, 0 business source edits, 0 mandatory config files, and 0 committed generated files. Use Extend mode for targeted domain scenarios (resources, gated writes, GIS/BIM ready barriers, voice/avatar plugins) and Audit mode for full Stage 0-6 enterprise capability audits and INTEGRATION_REPORT.md scorecards.
 ---
 
-# Spotlight Integrate (1.0 Zero-Invasion Edition)
+# Spotlight Integrate (1.1 Zero-Config Lightweight Edition)
 
-Turn **this** host app into an Agent-ready **Spotlight 1.0** frontend with **minimum invasion (0 business source edits by default)**.
-The host application owns Router, Store, Service, GIS/BIM/3D engines, and permissions; `@inupedia/spotlight` binds verified capabilities at L0–L3, and `@inupedia/spotlight-server` runs the headless DSH Agent runtime (`search_tools`, `ask_user_question`, knowledge/memory tools, and fail-closed host approvals).
+Turn **this** host app into an Agent-ready **Spotlight** frontend with **0 business source edits** and **0 committed generated files**.
+The host application remains the single source of truth for Router, Store, Service, GIS/BIM/3D engines, and permissions.
 
-Do not copy another product's domains or invent capabilities that do not exist in the host.
+## Choose the Right Integration Mode (Default: `Quick`)
 
-## Read first (mandatory)
+| Mode | Typical User Prompt | What to Execute | Target Footprint |
+| --- | --- | --- | --- |
+| **`Quick` (Default)** | `"帮我接入 Spotlight"` / `"Install Spotlight"` | Minimal 4-step install, Vite virtual lazy catalog, `lite` UI, `spotlight verify` | **0** business edits, **0** config files, **0** generated files, **<= 15 LOC** |
+| **`Extend`** | `"让 Spotlight 支持水库监控/视频/归档"` | Targeted `spotlight.config.ts` overrides, `useSpotlightResource`, `confirm: true` gated writes, `useSpotlightReady` L3 barriers, or `voicePlugin()` / `avatarPlugin()` | **0** business edits (or `1` `useSpotlightReady` hook for GIS/3D) |
+| **`Audit`** | `"全面分析并智能化改造该项目"` | Full Stage 0–6 scan, domain verification, gold pressure tests, and `npx spotlight report --base <git-ref>` scorecard | Authoritative Git-diff + 11-metric `INTEGRATION_REPORT.md` |
 
-1. [architecture.md](architecture.md) — Spotlight 1.0 DSH boundary, L0–L3 + GATED capability hierarchy, fail-closed safety, quality metrics
-2. [standard.md](standard.md) — compatibility, unified `@inupedia/spotlight` package, zero-diff `spotlight.config.ts` layout, env, boot
-3. [testing.md](testing.md) — `spotlight scan` / `spotlight report`, gold tests, approval/disambiguation checks, live DSH verification
-4. Then the pipeline files below
+> **Hard default:** Unless the user explicitly asks for a domain extension (`Extend`) or a full enterprise transformation/audit (`Audit`), **always execute `Quick` mode and stop cleanly once verified**. Do **not** create `.spotlight-integrate/candidates/*`, `FRONTEND_OVERVIEW.md`, `spotlight.generated.ts`, or `spotlight.config.ts` during `Quick` mode.
 
-Pin `@inupedia/spotlight` (or `@inupedia/spotlight-*` if using split packages) to the exact verified **1.0.x** registry version. Verify peer dependencies (`vue: ^3.4.0 || ^3.5.0`, `pinia: ^2.1.0 || ^3.0.0`, `vite: ^5.0.0 || ^6.0.0 || ^7.0.0`) before modifying lockfiles.
+---
 
-## Pipeline (strict order)
+## Mode 1: `Quick` Integration (Default — 4 Steps)
 
-Resume from `.spotlight-integrate/PIPELINE_STATE.md` if present. Template: [methodology/00-pipeline-state.md](methodology/00-pipeline-state.md).
+### Step 1. Install the unified SDK
+Pin `@inupedia/spotlight` to the latest `1.1.x` release:
+```bash
+pnpm add @inupedia/spotlight
+```
+*(Only `vue: ^3.4.0 || ^3.5.0` is required; `pinia`, `md-editor-v3`, `pixi.js`, and `@inspira-ui/plugins` are all optional.)*
 
-| Stage | Spec                                                                             | Output                                                                                          |
-| ----- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| 0     | [methodology/01-stage0-overview.md](methodology/01-stage0-overview.md)           | `FRONTEND_OVERVIEW.md`, `COMPATIBILITY.md`, `npx spotlight scan --json`                         |
-| 1     | [methodology/02-stage1-extract.md](methodology/02-stage1-extract.md)             | `candidates/*` (L0 routes, L1 safe UI, L2 reads/actions, GATED writes, L3 GIS/3D)               |
-| 1.5   | [methodology/03-stage1.5-verify.md](methodology/03-stage1.5-verify.md)           | `verified.md`, `leftovers.md`, `rejected/`                                                      |
-| 2     | [methodology/04-stage2-tools.md](methodology/04-stage2-tools.md)                 | centralized `spotlight.config.ts` (`defineSpotlightBindings`) + optional resources              |
-| 3     | [methodology/05-stage3-skills.md](methodology/05-stage3-skills.md)               | tool/resource semantic review + optional `.inupedia/skills/**/SKILL.md` only for multi-step SOP |
-| 4     | [methodology/06-stage4-pressure-test.md](methodology/06-stage4-pressure-test.md) | `gold-questions.md`, benchmark plan/results                                                     |
-| 5     | [methodology/07-stage5-wire.md](methodology/07-stage5-wire.md)                   | `vite.config.*`, `main.ts` (`createSpotlight`), optional `useSpotlightReady`, `spotlight-project/` |
-| 6     | [methodology/08-stage6-report.md](methodology/08-stage6-report.md)               | `npx spotlight report` + `.spotlight-integrate/INTEGRATION_REPORT.md`                           |
+### Step 2. Add `spotlight()` to `vite.config.ts`
+```ts
+import { defineConfig } from "vite";
+import vue from "@vitejs/plugin-vue";
+import spotlight from "@inupedia/spotlight/vite";
 
-Extractors: [extractors/](extractors/). File snippets: [templates.md](templates.md). Shape-only example: [examples.md](examples.md). Human install + paste-to-LLM: [README.md](README.md) / [prompt.sh](prompt.sh).
+export default defineConfig({
+  plugins: [vue(), spotlight()],
+});
+```
+`spotlight()` automatically:
+- derives `projectId` from `package.json#name` and `frontendBuildId` from `VITE_BUILD_SHA` / mode;
+- builds `virtual:spotlight/catalog` in memory with **HMR** and **5-tier AST side-effect risk filtering** (auto-exposing only `safe_navigation` and `safe_readonly` L2 Store/Service capabilities while holding `uncertain` and blocking `explicit_write` / `high_risk`);
+- wraps every discovered tool handler in **lazy dynamic `() => import(...)`** so host route/GIS/BIM code-splitting is 100% preserved;
+- injects `virtual:spotlight/catalog` automatically into the module calling `createSpotlight(...)` and emits `dist/spotlight-client-manifest.json` on production builds.
 
-## Spotlight 1.0 runtime contract
+### Step 3. Mount `createSpotlight({ router })` in `src/main.ts`
+```ts
+import { createSpotlight } from "@inupedia/spotlight/vue";
+import "@inupedia/spotlight/style.css";
 
-The browser SDK drives the full 1.0 lifecycle automatically (`turnDriver.ts`):
+app.use(createSpotlight({ router }));
+```
+`createSpotlight({ router })` defaults to **`mode: "lite"`** (`<= 50 KB gzip`, `<= 30 ms` main-thread init, `0` boot network calls, `0` voice/Live2D/QR overhead), auto-detects or creates Pinia, auto-wires `L0` dynamic router navigation, and auto-attaches `L1` `elementPlusAdapter` (tabs, dialogs, filters, tables, and safe non-gated table row actions via `ep_table_row_action`).
 
-1. initialize capabilities & dynamic scope (`POST /v1/initialize`);
-2. create or reuse a session/thread (`POST /v1/threads`);
-3. start a turn with current `uiContext` and scoped `activeTools` (`POST /v1/threads/:threadId/turns`);
-4. consume ordered SSE events (`GET /v1/turns/:turnId/events`), handle `ask_user_question` cards, and enforce **fail-closed** `confirm: true` approvals via `POST /v1/turns/:turnId/approvals` (`inputDigest` verified on both client and server before any host handler runs);
-5. execute approved host tools, await `waitForSpotlightReady()` barriers (router/DOM/async GIS/BIM), and post `POST /v1/turns/:turnId/tool-results` with refreshed `uiContext` and `activeTools`.
+### Step 4. Verify zero-business-diff & build
+```bash
+npx spotlight verify --zero-business-diff
+```
 
-Never hand-roll SSE loops, local NL regex routers, or custom approval bypasses in host code.
+---
 
-## Hard rules
+## Mode 2: `Extend` (Targeted Scenario Expansion)
 
-1. **Zero-business-diff first.** Prefer `createSpotlight({ router, adapters })` + centralized `spotlight.config.ts` (`defineSpotlightBindings`) importing existing store/API/service functions. Edit business `.vue`/`.ts` files **only** when adding an L3 `useSpotlightReady` barrier or behavior-preserving `REFACTOR` explicitly requested by the user.
-2. **Host is the source of truth.** Bindings call existing Store / Service / Router / GIS capabilities without duplicating business logic.
-3. **No invented behavior.** Never fabricate endpoints, mock databases, or fake UI capabilities.
-4. **No mandatory `.inupedia/skills` boilerplate.** Spotlight 1.0 DSH natively discovers deferred tools via `search_tools` and disambiguates via `ask_user_question`. Do **not** generate `skill.knowledge` or one-skill-per-tool boilerplate; author a `SKILL.md` only when a multi-step domain SOP cannot be expressed by tool descriptions alone.
-5. **Gated actions default-deny & fail-closed.** Delete, pay, transfer, submit, audit/approve, reset, or irreversible external mutations are never auto-exposed. When explicitly requested by the user, bind them with `confirm: true` (`requiresConfirmation: true`) so both client UI approval and server `enforceServerApprovals` + `enforceTrustedManifest` guard execution.
-6. **Trusted manifest anti-escalation.** Build-time `spotlight-client-manifest.json` pins tool `tier`, `riskLevel`, `requiresConfirmation`, and `inputSchema`. Runtime `activeTools` must never Attempt to downgrade pinned safety metadata.
-7. **Dynamic catalogs are Resources.** Cameras, BIM components, tickets, users, or large entity sets use `useSpotlightResource` / `defineResourceProvider` so search, aliases, status, and disambiguation stay out of LLM prompts.
-8. **Async / GIS / BIM scenes use `useSpotlightReady`.** Whenever navigation or a tool triggers async map layers, 3D tiles, or lazy data loads, register a readiness predicate via `useSpotlightReady(() => isLoaded.value)` so post-tool `uiContext` snapshots reflect the settled state.
-9. **Multi-instance isolation.** Micro-frontends or embedded multi-app pages pass `isolateAutoDiscovered: true` (per-app `SpotlightScope`) so tools and context never leak across instances.
-10. **Memory identity is stable.** Pass an immutable authenticated user ID to `getMemorySubjectId`, never a rotating bearer token or anonymous session ID.
-11. **Quantify integration cost.** Every integration must run `npx spotlight report` and include the 11-metric Integration Cost Scorecard in `INTEGRATION_REPORT.md`.
-12. **Do not claim runtime accuracy without a live DSH Server run.** Static checks and `spotlight report` prove structural and zero-invasion quality, not live LLM routing accuracy.
+When the user asks to unlock specific domain capabilities beyond automatic `L0` + `L1` + safe `L2`:
+1. **Promote or refine L2 / GATED bindings centrally** in optional `spotlight.config.ts` (`defineSpotlightBindings`). Every mutating or `GATED` action **must** set `confirm: true` (`requiresConfirmation: true`) for fail-closed client + server `inputDigest` approval.
+2. **Expose large dynamic entity sets** (cameras, BIM components, stations, tickets) via `useSpotlightResource` / `defineResourceProvider`.
+3. **Gate async GIS / BIM / 3D engines (`L3`)** with `useSpotlightReady(() => sceneReady.value)` and `{ requiresReady: "scene-label" }` so tools wait for engine readiness and degrade gracefully on timeout.
+4. **Opt into Voice or Digital-Human Avatar (`mode: "full"`)** only when requested:
+   ```ts
+   import { createSpotlight, voicePlugin, avatarPlugin } from "@inupedia/spotlight/vue";
+
+   app.use(createSpotlight({
+     router,
+     plugins: [voicePlugin(), avatarPlugin()],
+   }));
+   ```
+
+---
+
+## Mode 3: `Audit` (Full Enterprise Stage 0–6 Pipeline)
+
+Only when the user requests a comprehensive project audit, benchmark suite, or full transformation report, read and follow:
+1. [architecture.md](architecture.md), [standard.md](standard.md), [testing.md](testing.md)
+2. Stages 0–6 in [methodology/](methodology/) (`01-stage0-overview.md` through `08-stage6-report.md`)
+3. Produce `.spotlight-integrate/INTEGRATION_REPORT.md` via `npx spotlight report --base <git-ref> --out .spotlight-integrate/INTEGRATION_REPORT.md`.
+
+---
+
+## Hard Safety & Engineering Rules (All Modes)
+
+1. **Zero-business-diff first.** Never scatter Agent wrapper code across `src/views/**` or `src/components/**`.
+2. **Preserve host lazy-loading.** Tool descriptors load at startup/search time; tool implementations load on first execution (`await import(...)`). Never eagerly import lazy GIS/BIM/player modules into the entry chunk.
+3. **5-tier risk classification is fail-closed.** Never assume a `get*` prefix means read-only — AST body side effects (`DELETE`/`PUT`/`PATCH`, non-query `POST`, storage writes) override naming. `UNCERTAIN` functions stay unexposed until reviewed; `GATED` writes require `confirm: true`.
+4. **No mandatory `.inupedia/skills` or `spotlight.generated.ts`.** DSH discovers tools natively via `search_tools` and disambiguates via `ask_user_question`. Keep `npx spotlight generate` strictly for optional offline inspection or non-Vite builds.
+5. **Multi-instance & memory hygiene.** Pass `isolateAutoDiscovered: true` in multi-app hosts, and use an immutable authenticated user ID for `getMemorySubjectId`.

@@ -917,6 +917,17 @@ async function buildRemotePayload(
   };
 }
 
+function computeToolDescriptorsSignature(
+  tools: readonly { name: string; description?: string; inputSchema?: unknown }[],
+): string {
+  return tools
+    .map(
+      (t) =>
+        `${t.name}:${t.description ?? ""}:${JSON.stringify(t.inputSchema ?? null)}`,
+    )
+    .join("|");
+}
+
 export async function runRemoteSpotlightPipeline(
   userQuestion: string,
   api: HandlerApi,
@@ -931,6 +942,9 @@ export async function runRemoteSpotlightPipeline(
       { ...options, scope },
     );
     const allowedHostNames = new Set(hostManifest.tools.map((t) => t.name));
+    let lastSentToolsSignature = computeToolDescriptorsSignature(
+      payload.activeTools ?? [],
+    );
     const sideEffectMap = new Map(
       hostManifest.tools.map((tool) => [tool.name, tool.sideEffect]),
     );
@@ -1127,9 +1141,14 @@ export async function runRemoteSpotlightPipeline(
         allowedHostNames.add(tool.name);
         sideEffectMap.set(tool.name, tool.sideEffect);
       }
+      const nextSignature = computeToolDescriptorsSignature(nextActiveTools);
+      const toolsChanged = nextSignature !== lastSentToolsSignature;
+      if (toolsChanged) {
+        lastSentToolsSignature = nextSignature;
+      }
       return {
         uiContext: nextUiContext,
-        activeTools: nextActiveTools,
+        ...(toolsChanged ? { activeTools: nextActiveTools } : {}),
       };
     },
     submitToolApproval: (id, approval, sig) =>

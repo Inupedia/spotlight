@@ -1,9 +1,15 @@
 export {
+  avatarPlugin,
   createSpotlight,
+  voicePlugin,
   type CreateSpotlightOptions,
+  type SpotlightFeaturePlugin,
   type SpotlightRouterLike,
   type SpotlightRuntimeAdapter,
 } from "./createSpotlight.js";
+export {
+  resolveSpotlightUiMode,
+} from "./mountShell.js";
 export {
   elementPlusAdapter,
   inspectElementPlusDom,
@@ -35,6 +41,7 @@ export {
   SPOTLIGHT_CONFIG_KEY,
   type SpotlightConfig,
   type SpotlightQuickPanelActions,
+  type SpotlightUiMode,
   type SpotlightVuePluginOptions,
 } from "./config.js";
 export {
@@ -151,10 +158,12 @@ export {
   SPOTLIGHT_PIPELINE_STEP_IDS,
   SPOTLIGHT_PIPELINE_STEP_LABELS,
 } from "./store/pipeline/constants.js";
-export { initSpotlightMarkdownPreview } from "./store/pipeline/spotlightMarkdown.js";
 export {
   formatSpotlightKnowledgeMarkdown,
+  getCustomSpotlightMarkdownComponent,
+  initSpotlightMarkdownPreview,
   preprocessKnowledgeMarkdown,
+  renderSpotlightMarkdownHtml,
 } from "./store/pipeline/spotlightMarkdown.js";
 export { formatToolFailure } from "./store/pipeline/errors.js";
 export { getSuggestedQuestions } from "./store/capabilities.js";

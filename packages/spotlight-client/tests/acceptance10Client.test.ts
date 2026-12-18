@@ -698,4 +698,75 @@ export const useOrderStore = defineStore("orders", () => {
       refactoredVerify.report.gitDiff?.businessLinesAdded,
     ).toBeGreaterThan(0);
   });
+
+  it("1.1 Risk Classifier & Lazy Bindings: inspects AST body even on get* functions, separates POST query vs uncertain POST, and emits lazy dynamic imports", () => {
+    const dir = mkdtempSync(join(tmpdir(), "spotlight-risk-5tier-"));
+    tempDirs.push(dir);
+    mkdirSync(join(dir, "src", "api"), { recursive: true });
+
+    writeFileSync(
+      join(dir, "src", "api", "reservoir.ts"),
+      `import axios from "axios";
+/** 伪装成 get 前缀但内部执行 DELETE 的危险函数 */
+export async function getReservoirAndDeleteCache(id: string) {
+  return axios.delete("/api/reservoir/" + id);
+}
+/** 明确的 POST 分页只读查询接口 */
+export async function queryReservoirLevels(stationCode: string) {
+  return axios.post("/api/reservoir/query", { stationCode });
+}
+/** 语义不明确的未知 POST 接口（即使以 get 开头也必须归为 UNCERTAIN 待审） */
+export async function getDispatchedTaskResult(taskId: string) {
+  return axios.post("/api/tasks/execute", { taskId });
+}
+/** 模糊动作命名（process/handle/execute）归为 UNCERTAIN */
+export async function processTelemetryBatch(batchId: string) {
+  return batchId;
+}
+/** 明确导航动作 */
+export function flyToReservoirGate(gateId: string) {
+  return { gateId };
+}
+`,
+      "utf8",
+    );
+
+    const scan = scanProjectCapabilities({ projectRoot: dir });
+    const byName = new Map(scan.candidates.map((c) => [c.name, c]));
+
+    // 1. get* with hidden DELETE -> high_risk (GATED)
+    expect(byName.get("getReservoirAndDeleteCache")).toMatchObject({
+      classification: "GATED",
+      riskCategory: "high_risk",
+    });
+    // 2. POST to /query -> safe_readonly (L2)
+    expect(byName.get("queryReservoirLevels")).toMatchObject({
+      classification: "L2",
+      riskCategory: "safe_readonly",
+    });
+    // 3. get* with POST to /execute -> explicit_write or high_risk or uncertain (never L2!)
+    expect(byName.get("getDispatchedTaskResult")?.classification).not.toBe("L2");
+    // 4. process* -> UNCERTAIN (held for review)
+    expect(byName.get("processTelemetryBatch")).toMatchObject({
+      classification: "UNCERTAIN",
+      riskCategory: "uncertain",
+    });
+    // 5. flyTo* -> safe_navigation (L2)
+    expect(byName.get("flyToReservoirGate")).toMatchObject({
+      classification: "L2",
+      riskCategory: "safe_navigation",
+    });
+
+    // Auto-generation ONLY includes safe L2 and uses lazy dynamic `await import(...)`!
+    const gen = generateProjectBindings({ projectRoot: dir });
+    expect(gen.generatedTools).toEqual(
+      expect.arrayContaining(["queryReservoirLevels", "flyToReservoirGate"]),
+    );
+    expect(gen.generatedTools).not.toContain("getReservoirAndDeleteCache");
+    expect(gen.generatedTools).not.toContain("getDispatchedTaskResult");
+    expect(gen.generatedTools).not.toContain("processTelemetryBatch");
+    expect(gen.skippedUncertain.length).toBeGreaterThanOrEqual(1);
+    expect(gen.code).toContain('await import("./src/api/reservoir")');
+    expect(gen.code).not.toMatch(/^import\s+\{[^}]*queryReservoirLevels/m);
+  });
 });

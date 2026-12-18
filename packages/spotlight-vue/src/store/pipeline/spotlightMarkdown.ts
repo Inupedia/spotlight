@@ -155,7 +155,195 @@ export async function formatSpotlightKnowledgeMarkdown(
   return preprocessed ? preprocessed.trim() : "";
 }
 
-/** 保留入口：预览统一走 SpotlightMarkdownPreview，无需重复挂 markdown-it 规则。 */
-export function initSpotlightMarkdownPreview(): void {
-  // no-op
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderInlineMarkdown(escapedLine: string): string {
+  // Protect inline code spans first
+  const codeSpans: string[] = [];
+  let text = escapedLine.replace(/`([^`]+)`/g, (_m, code: string) => {
+    const idx = codeSpans.push(`<code>${code}</code>`) - 1;
+    return `\u0000CODE_${idx}\u0000`;
+  });
+
+  // Safe http/https links
+  text = text.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
+  );
+  // Bold & italic
+  text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+  text = text.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "<em>$1</em>");
+
+  return text.replace(
+    /\u0000CODE_(\d+)\u0000/g,
+    (_m, idxStr: string) => codeSpans[Number(idxStr)] ?? "",
+  );
+}
+
+/**
+ * Zero-dependency, XSS-safe GFM Markdown-to-HTML renderer for Spotlight Lite & Full HUD.
+ * Eliminates the ~600 KB `md-editor-v3` bundle and mandatory peer dependency.
+ */
+export function renderSpotlightMarkdownHtml(rawText: string): string {
+  const normalized = preprocessKnowledgeMarkdown(rawText || "");
+  if (!normalized) return "";
+
+  const lines = normalized.split("\n");
+  const html: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    const fenceMatch = /^```([a-zA-Z0-9_-]*)\s*$/.exec(trimmed);
+    if (fenceMatch) {
+      const lang = escapeHtml(fenceMatch[1] || "");
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !/^```\s*$/.test(lines[i]!.trim())) {
+        codeLines.push(escapeHtml(lines[i]!));
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const langAttr = lang ? ` data-lang="${lang}"` : "";
+      html.push(`<pre${langAttr}><code>${codeLines.join("\n")}</code></pre>`);
+      continue;
+    }
+
+    // Heading
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      const level = headingMatch[1]!.length;
+      const body = renderInlineMarkdown(escapeHtml(headingMatch[2]!));
+      html.push(`<h${level}>${body}</h${level}>`);
+      i += 1;
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(?:---|\*\*\*|___)\s*$/.test(trimmed)) {
+      html.push("<hr />");
+      i += 1;
+      continue;
+    }
+
+    // GFM Pipe Table
+    if (
+      /^\|.*\|$/.test(trimmed) &&
+      i + 1 < lines.length &&
+      /^\|[\s|:-]+\|$/.test(lines[i + 1]!.trim())
+    ) {
+      const parseRow = (rowLine: string) =>
+        rowLine
+          .trim()
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((cell) => renderInlineMarkdown(escapeHtml(cell.trim())));
+      const headers = parseRow(trimmed);
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (i < lines.length && /^\|.*\|$/.test(lines[i]!.trim())) {
+        bodyRows.push(parseRow(lines[i]!));
+        i += 1;
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>`;
+      const tbody = bodyRows.length
+        ? `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody>`
+        : "";
+      html.push(
+        `<div class="spotlight-md-table-wrap"><table>${thead}${tbody}</table></div>`,
+      );
+      continue;
+    }
+
+    // Blockquote
+    if (trimmed.startsWith(">")) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && lines[i]!.trim().startsWith(">")) {
+        quoteLines.push(
+          renderInlineMarkdown(
+            escapeHtml(lines[i]!.trim().replace(/^>\s?/, "")),
+          ),
+        );
+        i += 1;
+      }
+      html.push(`<blockquote>${quoteLines.join("<br />")}</blockquote>`);
+      continue;
+    }
+
+    // Unordered list
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^[-*+]\s+/.test(lines[i]!.trim())) {
+        items.push(
+          `<li>${renderInlineMarkdown(escapeHtml(lines[i]!.trim().replace(/^[-*+]\s+/, "")))}</li>`,
+        );
+        i += 1;
+      }
+      html.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i]!.trim())) {
+        items.push(
+          `<li>${renderInlineMarkdown(escapeHtml(lines[i]!.trim().replace(/^\d+[.)]\s+/, "")))}</li>`,
+        );
+        i += 1;
+      }
+      html.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+
+    // Paragraph
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i]!.trim() !== "" &&
+      !/^(#{1,6}\s+|```|[-*+]\s+|\d+[.)]\s+|>\s?|\|.*\|$)/.test(
+        lines[i]!.trim(),
+      )
+    ) {
+      paraLines.push(renderInlineMarkdown(escapeHtml(lines[i]!.trim())));
+      i += 1;
+    }
+    html.push(`<p>${paraLines.join("<br />")}</p>`);
+  }
+
+  return html.join("\n");
+}
+
+let customMarkdownComponent: unknown = null;
+
+/**
+ * Optional Markdown renderer hook.
+ * By default Spotlight uses its built-in zero-dependency GFM renderer; pass a custom Vue
+ * component (e.g. `MdPreview`) only if your host wants custom rich-markdown extensions.
+ */
+export function initSpotlightMarkdownPreview(customComponent?: unknown): void {
+  if (customComponent) {
+    customMarkdownComponent = customComponent;
+  }
+}
+
+export function getCustomSpotlightMarkdownComponent(): unknown {
+  return customMarkdownComponent;
 }

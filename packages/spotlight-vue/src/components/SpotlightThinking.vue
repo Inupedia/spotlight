@@ -398,11 +398,9 @@
                       v-if="item.type === 'text' && item.text.trim()"
                       class="thinking-bar-step-text thinking-bar-step-markdown"
                     >
-                      <MdPreview
+                      <SpotlightMarkdownPreview
                         :model-value="humanizeSpotlightStepContent(item.text)"
                         theme="dark"
-                        preview-theme="github"
-                        code-theme="github"
                         class="thinking-bar-md-preview"
                       />
                     </div>
@@ -508,13 +506,11 @@
                   v-else-if="step.content"
                   class="thinking-bar-step-text thinking-bar-step-markdown"
                 >
-                  <MdPreview
+                  <SpotlightMarkdownPreview
                     :model-value="
                       getIntentStepDisplayContent(step.content ?? '')
                     "
                     theme="dark"
-                    preview-theme="github"
-                    code-theme="github"
                     class="thinking-bar-md-preview"
                   />
                 </div>
@@ -814,8 +810,6 @@ import {
   ref,
   watch,
 } from "vue";
-import { MdPreview } from "md-editor-v3";
-import "md-editor-v3/lib/preview.css";
 import SpotlightMarkdownPreview from "./SpotlightMarkdownPreview.vue";
 import type {
   SpotlightActionCardAction,

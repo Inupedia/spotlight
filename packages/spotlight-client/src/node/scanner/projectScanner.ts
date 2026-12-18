@@ -10,7 +10,20 @@ const traverseAst = ((
   traverseImport as unknown as { default?: typeof traverseImport }
 ).default ?? traverseImport) as typeof traverseImport;
 
-export type CapabilityClassificationLevel = "L0" | "L1" | "L2" | "GATED" | "L3";
+export type CapabilityClassificationLevel =
+  | "L0"
+  | "L1"
+  | "L2"
+  | "UNCERTAIN"
+  | "GATED"
+  | "L3";
+
+export type CandidateRiskCategory =
+  | "safe_navigation"
+  | "safe_readonly"
+  | "uncertain"
+  | "explicit_write"
+  | "high_risk";
 
 export interface ScannedRouteCapability {
   path: string;
@@ -38,7 +51,9 @@ export interface ScannedCandidateAction {
   sourceKind: "store" | "service" | "composable" | "module";
   /** Exported Pinia store hook name (e.g. `useProjectStore`) when `sourceKind === "store"`. */
   storeExportName?: string;
-  classification: "L2" | "GATED";
+  classification: "L2" | "UNCERTAIN" | "GATED";
+  riskCategory: CandidateRiskCategory;
+  sideEffectSignals?: string[];
   recommendedTier: "context" | "navigate" | "mutate";
   requiresConfirmation: boolean;
   description?: string;
@@ -162,9 +177,10 @@ export interface SpotlightIntegrationCostReport {
     l1CoveredViewsCount: number;
     l1SafeUiWidgetsCount: number;
     usesElementPlusAdapter: boolean;
-    /** 9. L2 bound vs candidate read/UI actions. */
+    /** 9. L2 bound vs candidate read/UI actions (+ uncertain candidates held for review). */
     l2BoundToolsCount: number;
     l2UnboundCandidatesCount: number;
+    uncertainCandidatesCount: number;
     /** 10. GATED high-risk candidates (default-denied unless bound with confirm: true) & L3 GIS/3D modules. */
     gatedCandidatesCount: number;
     gatedTemplateButtonsCount: number;
@@ -203,11 +219,23 @@ const IGNORED_DIRS = new Set([
 const GATED_BUTTON_REGEX =
   /删除|移除|清空|作废|退回|驳回|提交|保存|新建|创建|修改|编辑|付款|支付|打款|转账|审批|审核|发布|下线|重置|注销|解绑|delete|remove|drop|wipe|submit|save|pay|transfer|approve|reject|publish/iu;
 
+const HIGH_RISK_FUNC_REGEX =
+  /^(delete|remove|drop|clear|wipe|destroy|purge|pay|transfer|refund|approve|reject|audit|revoke|reset|terminate|ban)/i;
+
+const HIGH_RISK_DOMAIN_REGEX =
+  /(^|\/|-|_)(auth|login|logout|token|password|secret|payment|billing|refund)(\/|-|_|\.)/i;
+
 const MUTATE_FUNC_REGEX =
   /^(create|add|insert|update|edit|patch|save|submit|delete|remove|drop|clear|wipe|approve|reject|audit|pay|transfer|publish|unpublish|reset|cancel|bind|unbind|upload|import|assign|revoke|archive)/i;
 
+const NAV_FUNC_REGEX =
+  /^(select|focus|flyTo|zoom|switch|open|show|toggle|preview|locate|highlight|navigate|goto|panTo)/i;
+
 const QUERY_FUNC_REGEX =
-  /^(get|list|query|search|fetch|find|load|read|count|stat|inspect|check|filter|sort|select|focus|flyTo|zoom|switch|open|show|toggle|preview|locate|highlight|export)/i;
+  /^(get|list|query|search|fetch|find|load|read|count|stat|inspect|check|filter|sort|select|focus|flyTo|zoom|switch|open|show|toggle|preview|locate|highlight)/i;
+
+const AMBIGUOUS_FUNC_REGEX =
+  /^(process|execute|handle|on[A-Z_]|request|run|dispatch|perform|trigger|invoke|do[A-Z_]|sync|apply|export)/u;
 
 const L3_ENGINE_PACKAGES: Array<{ pattern: RegExp; label: string }> = [
   { pattern: /^cesium(\/|$)/i, label: "cesium" },
@@ -417,9 +445,17 @@ function extractFunctionParams(
         required: !param.optional,
       });
     } else if (t.isAssignmentPattern(param) && t.isIdentifier(param.left)) {
+      let inferredType = formatTsType(param.left.typeAnnotation);
+      if (inferredType === "unknown") {
+        if (t.isNumericLiteral(param.right)) inferredType = "number";
+        else if (t.isStringLiteral(param.right) || t.isTemplateLiteral(param.right)) inferredType = "string";
+        else if (t.isBooleanLiteral(param.right)) inferredType = "boolean";
+        else if (t.isArrayExpression(param.right)) inferredType = "array";
+        else if (t.isObjectExpression(param.right)) inferredType = "object";
+      }
       out.push({
         name: param.left.name,
-        type: formatTsType(param.left.typeAnnotation),
+        type: inferredType,
         required: false,
       });
     } else if (t.isObjectPattern(param)) {
@@ -453,16 +489,217 @@ function extractLeadingComment(node: t.Node): string | undefined {
   return cleaned || undefined;
 }
 
-function bodyContainsMutatingHttpCall(fnNode: t.Function): boolean {
-  let found = false;
-  const code = JSON.stringify(fnNode.body);
-  if (
-    /"(post|put|patch|delete)"/i.test(code) &&
-    /"(POST|PUT|PATCH|DELETE|post|put|patch|delete)"/.test(code)
-  ) {
-    found = true;
+function extractStaticStringExpr(node: t.Node | null | undefined): string | null {
+  if (!node) return null;
+  if (t.isStringLiteral(node)) return node.value;
+  if (t.isTemplateLiteral(node)) {
+    return node.quasis.map((q) => q.value.raw).join("*");
   }
-  return found;
+  if (t.isBinaryExpression(node) && node.operator === "+") {
+    const left = extractStaticStringExpr(node.left) ?? "";
+    const right = extractStaticStringExpr(node.right) ?? "";
+    return `${left}${right}` || null;
+  }
+  return null;
+}
+
+const POST_HIGH_RISK_URL_REGEX =
+  /(?:^|\/|-|_)(delete|remove|drop|wipe|destroy|purge|pay|payment|transfer|refund|approve|reject|audit|revoke|reset)(?:\/|$|\?|-|_)/i;
+const POST_WRITE_URL_REGEX =
+  /(?:^|\/|-|_)(create|add|insert|update|edit|patch|save|submit|upload|import|publish|unpublish|archive|bind|unbind|assign|cancel)(?:\/|$|\?|-|_)/i;
+const POST_READ_QUERY_URL_REGEX =
+  /(?:^|\/|-|_)(query|search|list|page|find|get|fetch|read|count|stat|stats|detail|details|info|tree|options|suggest|check|inspect)(?:\/|$|\?|-|_)/i;
+
+function classifyPostUrlSignal(url: string | null): string {
+  if (!url) return "http:POST_UNKNOWN";
+  if (POST_HIGH_RISK_URL_REGEX.test(url)) return "http:POST_HIGH_RISK";
+  if (POST_WRITE_URL_REGEX.test(url)) return "http:POST_WRITE";
+  if (POST_READ_QUERY_URL_REGEX.test(url)) return "http:POST_READ_QUERY";
+  return "http:POST_UNKNOWN";
+}
+
+/**
+ * 5-tier AST side-effect & semantic risk analyzer.
+ * NEVER skips function body inspection when a function name starts with `get` / `query`.
+ */
+export function analyzeFunctionRisk(
+  fnName: string,
+  relPath: string,
+  fnNode: t.Function,
+): {
+  riskCategory: CandidateRiskCategory;
+  classification: "L2" | "UNCERTAIN" | "GATED";
+  recommendedTier: "context" | "navigate" | "mutate";
+  requiresConfirmation: boolean;
+  signals: string[];
+} | null {
+  const signals = new Set<string>();
+
+  const inspectSubtree = (rootNode: t.Node | null | undefined) => {
+    if (!rootNode) return;
+    const visitNode = (node: t.Node) => {
+      if (t.isCallExpression(node)) {
+        const callee = node.callee;
+        if (t.isMemberExpression(callee) && t.isIdentifier(callee.property)) {
+          const prop = callee.property.name;
+          const lowerProp = prop.toLowerCase();
+          const objName = t.isIdentifier(callee.object) ? callee.object.name : "";
+
+          if (
+            (objName === "localStorage" || objName === "sessionStorage") &&
+            (prop === "setItem" || prop === "removeItem" || prop === "clear")
+          ) {
+            signals.add("storage:mutate");
+          } else if (lowerProp === "delete") {
+            // Distinguish Set/Map.delete on local state vs HTTP client .delete("/url")
+            const arg0 = extractStaticStringExpr(node.arguments[0]);
+            if (
+              arg0?.includes("/") ||
+              /^(axios|http|api|client|request|service|\$http)$/i.test(objName)
+            ) {
+              signals.add("http:DELETE");
+            }
+          } else if (lowerProp === "put" || lowerProp === "patch") {
+            signals.add("http:PUT_PATCH");
+          } else if (lowerProp === "post") {
+            const url = extractStaticStringExpr(node.arguments[0]);
+            signals.add(classifyPostUrlSignal(url));
+          } else if (lowerProp === "get" || lowerProp === "head") {
+            const arg0 = extractStaticStringExpr(node.arguments[0]);
+            if (arg0?.includes("/")) signals.add("http:GET");
+          } else if (HIGH_RISK_FUNC_REGEX.test(prop) && prop !== fnName) {
+            signals.add(`call:${prop}`);
+          } else if (MUTATE_FUNC_REGEX.test(prop) && prop !== fnName) {
+            signals.add(`call_write:${prop}`);
+          }
+        } else if (t.isIdentifier(callee)) {
+          const name = callee.name;
+          if (/^(fetch|request|http|axios|apiRequest)$/i.test(name)) {
+            let method: string | null = null;
+            let url: string | null = extractStaticStringExpr(node.arguments[0]);
+            for (const arg of node.arguments) {
+              if (t.isObjectExpression(arg)) {
+                const m = getObjectPropLiteralString(arg, "method");
+                if (m) method = m.toUpperCase();
+                const u = getObjectPropLiteralString(arg, "url");
+                if (u) url = u;
+              }
+            }
+            if (method === "DELETE") signals.add("http:DELETE");
+            else if (method === "PUT" || method === "PATCH") signals.add("http:PUT_PATCH");
+            else if (method === "POST") signals.add(classifyPostUrlSignal(url));
+            else if (method === "GET") signals.add("http:GET");
+            else if (!method) signals.add("http:GENERIC_REQUEST");
+          } else if (HIGH_RISK_FUNC_REGEX.test(name) && name !== fnName) {
+            signals.add(`call:${name}`);
+          } else if (MUTATE_FUNC_REGEX.test(name) && name !== fnName) {
+            signals.add(`call_write:${name}`);
+          }
+        }
+      } else if (t.isAssignmentExpression(node)) {
+        if (
+          t.isMemberExpression(node.left) &&
+          t.isIdentifier(node.left.object) &&
+          t.isIdentifier(node.left.property) &&
+          node.left.object.name === "document" &&
+          node.left.property.name === "cookie"
+        ) {
+          signals.add("cookie:mutate");
+        }
+      }
+
+      for (const key of t.VISITOR_KEYS[node.type] ?? []) {
+        const child = (node as unknown as Record<string, unknown>)[key];
+        if (Array.isArray(child)) {
+          for (const item of child) {
+            if (item && typeof item === "object" && "type" in item) {
+              visitNode(item as t.Node);
+            }
+          }
+        } else if (child && typeof child === "object" && "type" in child) {
+          visitNode(child as t.Node);
+        }
+      }
+    };
+    visitNode(rootNode);
+  };
+
+  inspectSubtree(fnNode.body);
+
+  const signalList = [...signals];
+  const hasHighRiskSignal = signalList.some(
+    (s) => s === "http:DELETE" || s === "http:POST_HIGH_RISK" || s.startsWith("call:"),
+  );
+  const hasWriteSignal = signalList.some(
+    (s) =>
+      s === "http:PUT_PATCH" ||
+      s === "http:POST_WRITE" ||
+      s === "storage:mutate" ||
+      s === "cookie:mutate" ||
+      s.startsWith("call_write:"),
+  );
+  const hasAmbiguousSignal = signalList.some(
+    (s) => s === "http:POST_UNKNOWN" || s === "http:GENERIC_REQUEST",
+  );
+
+  const isHighRiskNameOrPath =
+    HIGH_RISK_FUNC_REGEX.test(fnName) || HIGH_RISK_DOMAIN_REGEX.test(`${relPath}/${fnName}`);
+  const isMutateName = MUTATE_FUNC_REGEX.test(fnName);
+  const isNavName = NAV_FUNC_REGEX.test(fnName);
+  const isQueryName = QUERY_FUNC_REGEX.test(fnName);
+  const isAmbiguousName = AMBIGUOUS_FUNC_REGEX.test(fnName);
+
+  if (isHighRiskNameOrPath || hasHighRiskSignal) {
+    return {
+      riskCategory: "high_risk",
+      classification: "GATED",
+      recommendedTier: "mutate",
+      requiresConfirmation: true,
+      signals: signalList,
+    };
+  }
+
+  if (isMutateName || hasWriteSignal) {
+    return {
+      riskCategory: "explicit_write",
+      classification: "GATED",
+      recommendedTier: "mutate",
+      requiresConfirmation: true,
+      signals: signalList,
+    };
+  }
+
+  if (hasAmbiguousSignal || isAmbiguousName) {
+    return {
+      riskCategory: "uncertain",
+      classification: "UNCERTAIN",
+      recommendedTier: "context",
+      requiresConfirmation: false,
+      signals: signalList,
+    };
+  }
+
+  if (isNavName) {
+    return {
+      riskCategory: "safe_navigation",
+      classification: "L2",
+      recommendedTier: "navigate",
+      requiresConfirmation: false,
+      signals: signalList,
+    };
+  }
+
+  if (isQueryName) {
+    return {
+      riskCategory: "safe_readonly",
+      classification: "L2",
+      recommendedTier: "context",
+      requiresConfirmation: false,
+      signals: signalList,
+    };
+  }
+
+  return null;
 }
 
 function getObjectPropLiteralString(
@@ -670,26 +907,19 @@ export function scanProjectCapabilities(
         const kind = overrideKind ?? candidateSourceKind;
         if (!kind) return;
         if (fnName.startsWith("_")) return;
-        const isMutateName = MUTATE_FUNC_REGEX.test(fnName);
-        const isQueryName = QUERY_FUNC_REGEX.test(fnName);
-        const hasMutateHttp = !isQueryName && bodyContainsMutatingHttpCall(fnNode);
-        if (!isMutateName && !isQueryName && !hasMutateHttp) return;
+        const risk = analyzeFunctionRisk(fnName, relPath, fnNode);
+        if (!risk) return;
 
-        const isGated = isMutateName || hasMutateHttp;
         rawCandidates.push({
           name: fnName,
           file: relPath,
           sourceKind: kind,
           ...(storeExportName ? { storeExportName } : {}),
-          classification: isGated ? "GATED" : "L2",
-          recommendedTier: isGated
-            ? "mutate"
-            : /^(select|focus|flyTo|zoom|switch|open|show|toggle|locate)/i.test(
-                  fnName,
-                )
-              ? "navigate"
-              : "context",
-          requiresConfirmation: isGated,
+          classification: risk.classification,
+          riskCategory: risk.riskCategory,
+          ...(risk.signals.length > 0 ? { sideEffectSignals: risk.signals } : {}),
+          recommendedTier: risk.recommendedTier,
+          requiresConfirmation: risk.requiresConfirmation,
           description: extractLeadingComment(commentOwner),
           params: extractFunctionParams(fnNode.params),
         });
@@ -1437,6 +1667,9 @@ export function generateIntegrationCostReport(
   const l2UnboundCandidatesCount = scan.candidates.filter(
     (c) => c.classification === "L2" && !c.alreadyBound,
   ).length;
+  const uncertainCandidatesCount = scan.candidates.filter(
+    (c) => c.classification === "UNCERTAIN" && !c.alreadyBound,
+  ).length;
   const gatedCandidatesCount = scan.candidates.filter(
     (c) => c.classification === "GATED",
   ).length;
@@ -1477,6 +1710,7 @@ export function generateIntegrationCostReport(
       usesElementPlusAdapter: scan.usesElementPlusAdapter,
       l2BoundToolsCount: toolsByTier.context + toolsByTier.navigate,
       l2UnboundCandidatesCount,
+      uncertainCandidatesCount,
       gatedCandidatesCount,
       gatedTemplateButtonsCount,
       l3EngineModulesCount: scan.l3Modules.length,
@@ -1526,7 +1760,7 @@ export function formatIntegrationCostReportMarkdown(
     `| 6 | Unconfirmed \`mutate\` / High-Risk Tools | **${m.unconfirmedMutateToolsCount}** | ${m.unconfirmedMutateToolsCount === 0 ? "All mutate tools enforce `requiresConfirmation: true`" : m.unconfirmedMutateTools.map((t) => `\`${t}\``).join(", ")} |`,
     `| 7 | L0 Routes Discovered | **${m.l0RoutesCount}** | Auto-wired into \`navigateToRoute\` + dynamic post-login router sync |`,
     `| 8 | L1 Element Plus UI Views | **${m.l1CoveredViewsCount}** (\`${m.l1SafeUiWidgetsCount}\` widgets) | \`elementPlusAdapter\`: **${m.usesElementPlusAdapter ? "enabled" : "not enabled"}** |`,
-    `| 9 | L2 Domain Read/UI Capabilities | **${m.l2BoundToolsCount}** bound / **${m.l2UnboundCandidatesCount}** candidates | Candidate store/API query functions detected statically |`,
+    `| 9 | L2 Domain Read/UI Capabilities | **${m.l2BoundToolsCount}** bound / **${m.l2UnboundCandidatesCount}** safe / **${m.uncertainCandidatesCount}** uncertain | Safe L2 auto-discoverable via \`spotlight()\` virtual catalog |`,
     `| 10 | GATED High-Risk Candidates | **${m.gatedCandidatesCount}** fns / **${m.gatedTemplateButtonsCount}** danger-submit btns | Default-denied until explicitly exposed with \`confirm: true\` |`,
     `| 11 | L3 Heavy Engine Modules & Bundle | **${m.l3EngineModulesCount}** L3 files (\`${m.readyBarriersCount}\` \`useSpotlightReady\`) | Spotlight chunks: raw **${formatBytes(m.spotlightBundleRawBytes)}**, gzip **${formatBytes(m.spotlightBundleGzipBytes)}** |`,
     "",
@@ -1603,13 +1837,42 @@ export interface GenerateProjectBindingsOptions {
   overrides?: Record<string, SpotlightBindingOverride>;
   /** Runtime package import specifier (defaults to `"@inupedia/spotlight"`). */
   runtimeImport?: string;
+  /** Emit lazy dynamic `await import(...)` inside handlers so host code-splitting is preserved (default: `true`). */
+  lazyImports?: boolean;
 }
 
 export interface GenerateProjectBindingsResult {
   code: string;
   generatedTools: string[];
   skippedExcluded: string[];
+  skippedUncertain: string[];
   blockedGated: string[];
+}
+
+export interface VirtualAutoCatalogEntry {
+  descriptor: {
+    name: string;
+    version: string;
+    description: string;
+    tier: "query" | "navigate" | "mutate";
+    sideEffect: "none" | "ui" | "external";
+    replayPolicy: "safe" | "never";
+    riskLevel: "low" | "high";
+    requiresConfirmation?: boolean;
+    deferLoading: boolean;
+    inputSchema: {
+      type: "object";
+      properties: Record<string, Record<string, unknown>>;
+      required?: string[];
+      additionalProperties: boolean;
+    };
+  };
+  moduleAbsPath: string;
+  sourceKind: ScannedCandidateAction["sourceKind"];
+  exportName: string;
+  storeExportName?: string;
+  paramNames: string[];
+  passRawObject: boolean;
 }
 
 const DEFAULT_GENERATE_EXCLUDES = [
@@ -1640,24 +1903,62 @@ function toImportSpecifier(fromDir: string, targetFileAbs: string): string {
   return rel;
 }
 
+function buildInputSchemaFromScannedParams(params: ScannedFunctionParam[]): {
+  schema: VirtualAutoCatalogEntry["descriptor"]["inputSchema"];
+  validParams: ScannedFunctionParam[];
+  passRawObject: boolean;
+} {
+  if (
+    params.length === 1 &&
+    params[0] &&
+    mapScannedParamType(params[0].type) === "object"
+  ) {
+    return {
+      schema: {
+        type: "object",
+        properties: {},
+        additionalProperties: true,
+      },
+      validParams: [],
+      passRawObject: true,
+    };
+  }
+  const validParams = params.filter(
+    (p) => Boolean(p.name) && mapScannedParamType(p.type) !== "object",
+  );
+  const properties: Record<string, Record<string, unknown>> = {};
+  const required: string[] = [];
+  for (const p of validParams) {
+    properties[p.name] = { type: mapScannedParamType(p.type) };
+    if (p.required) required.push(p.name);
+  }
+  return {
+    schema: {
+      type: "object",
+      properties,
+      ...(required.length > 0 ? { required } : {}),
+      additionalProperties: false,
+    },
+    validParams,
+    passRawObject: false,
+  };
+}
+
 /**
- * Automatically generates zero-business-diff `defineSpotlightBindings` TypeScript code
- * for discovered safe `L2` service/composable/Pinia read & UI actions.
- *
- * - `GATED` mutating candidates are strictly blocked by default (unless explicitly enabled
- *   with `confirm: true` in `overrides`).
- * - Sensitive modules (`auth`, `login`, `token`, `payment`, `internal`, plus `options.exclude`)
- *   are excluded automatically.
- * - Generated `spotlight.generated.ts` loads before manual `spotlight.config.ts` so developers
- *   only maintain exceptions and overrides in `spotlight.config.ts`.
+ * Discovers safe L2 store/service capabilities in memory for Vite `virtual:spotlight/catalog`
+ * with zero generated files on disk and lazy dynamic `import()` execution.
  */
-export function generateProjectBindings(
-  options: GenerateProjectBindingsOptions,
-): GenerateProjectBindingsResult {
+export function discoverVirtualAutoCatalog(options: {
+  projectRoot: string;
+  exclude?: string[];
+  overrides?: Record<string, SpotlightBindingOverride>;
+}): {
+  entries: VirtualAutoCatalogEntry[];
+  skippedExcluded: string[];
+  skippedUncertain: string[];
+  blockedGated: string[];
+} {
   const projectRoot = resolve(options.projectRoot);
-  const outAbs = resolve(projectRoot, options.outFile ?? "spotlight.generated.ts");
-  const outDir = dirname(outAbs);
-  const runtimeImport = options.runtimeImport ?? "@inupedia/spotlight";
   const excludePatterns = [
     ...DEFAULT_GENERATE_EXCLUDES,
     ...(options.exclude ?? []),
@@ -1665,14 +1966,12 @@ export function generateProjectBindings(
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
   const overrides = options.overrides ?? {};
-
   const scan = scanProjectCapabilities({ projectRoot });
-  const generatedTools: string[] = [];
-  const skippedExcluded: string[] = [];
-  const blockedGated: string[] = [];
 
-  const importMap = new Map<string, Set<string>>();
-  const bindingEntries: string[] = [];
+  const entries: VirtualAutoCatalogEntry[] = [];
+  const skippedExcluded: string[] = [];
+  const skippedUncertain: string[] = [];
+  const blockedGated: string[] = [];
   const usedToolNames = new Set<string>();
   let aliasCounter = 0;
 
@@ -1703,6 +2002,11 @@ export function generateProjectBindings(
       continue;
     }
 
+    if (cand.classification === "UNCERTAIN" && override?.enabled !== true) {
+      skippedUncertain.push(`${cand.name} (${cand.file})`);
+      continue;
+    }
+
     if (cand.sourceKind === "store" && !cand.storeExportName) {
       continue;
     }
@@ -1714,60 +2018,141 @@ export function generateProjectBindings(
     }
     usedToolNames.add(toolName);
 
-    const absTarget = join(projectRoot, cand.file);
-    const importSpec = toImportSpecifier(outDir, absTarget);
+    const confirm = override?.confirm === true;
+    const tier: "query" | "navigate" | "mutate" = confirm
+      ? "mutate"
+      : cand.recommendedTier === "navigate"
+        ? "navigate"
+        : "query";
     const desc =
       override?.description?.trim() ||
       cand.description?.trim() ||
       `调用 ${cand.file} 中的 ${cand.name}`;
-    const confirmLine =
-      override?.confirm === true ? `\n    confirm: true,` : "";
+    const { schema, passRawObject } = buildInputSchemaFromScannedParams(
+      cand.params,
+    );
 
-    if (cand.sourceKind === "store" && cand.storeExportName) {
+    entries.push({
+      descriptor: {
+        name: toolName,
+        version: "1.0.0",
+        description: desc,
+        tier,
+        sideEffect: confirm ? "external" : tier === "navigate" ? "ui" : "none",
+        replayPolicy: confirm ? "never" : "safe",
+        riskLevel: confirm ? "high" : "low",
+        ...(confirm ? { requiresConfirmation: true } : {}),
+        deferLoading: true,
+        inputSchema: schema,
+      },
+      moduleAbsPath: join(projectRoot, cand.file),
+      sourceKind: cand.sourceKind,
+      exportName: cand.name,
+      ...(cand.storeExportName ? { storeExportName: cand.storeExportName } : {}),
+      paramNames: cand.params.map((p) => p.name),
+      passRawObject,
+    });
+  }
+
+  return {
+    entries,
+    skippedExcluded,
+    skippedUncertain,
+    blockedGated,
+  };
+}
+
+/**
+ * Automatically generates zero-business-diff `defineSpotlightBindings` TypeScript code
+ * for discovered safe `L2` service/composable/Pinia read & UI actions.
+ *
+ * - Uses lazy dynamic `await import(...)` by default so host route/engine lazy-loading is preserved.
+ * - `GATED` mutating candidates are strictly blocked by default (unless explicitly enabled
+ *   with `confirm: true` in `overrides`).
+ * - `UNCERTAIN` candidates (ambiguous names or non-query `POST` calls) are held for review unless
+ *   explicitly enabled in `overrides`.
+ * - Sensitive modules (`auth`, `login`, `token`, `payment`, `internal`, plus `options.exclude`)
+ *   are excluded automatically.
+ */
+export function generateProjectBindings(
+  options: GenerateProjectBindingsOptions,
+): GenerateProjectBindingsResult {
+  const projectRoot = resolve(options.projectRoot);
+  const outAbs = resolve(projectRoot, options.outFile ?? "spotlight.generated.ts");
+  const outDir = dirname(outAbs);
+  const runtimeImport = options.runtimeImport ?? "@inupedia/spotlight";
+  const useLazy = options.lazyImports ?? true;
+
+  const catalog = discoverVirtualAutoCatalog({
+    projectRoot,
+    exclude: options.exclude,
+    overrides: options.overrides,
+  });
+
+  const importMap = new Map<string, Set<string>>();
+  const bindingEntries: string[] = [];
+  let aliasCounter = 0;
+
+  for (const entry of catalog.entries) {
+    const importSpec = toImportSpecifier(outDir, entry.moduleAbsPath);
+    const props = entry.descriptor.inputSchema.properties;
+    const reqSet = new Set(entry.descriptor.inputSchema.required ?? []);
+    const propKeys = Object.keys(props);
+    const paramsBlock =
+      propKeys.length > 0
+        ? `\n    params: {\n${propKeys
+            .map(
+              (k) =>
+                `      ${JSON.stringify(k)}: { type: ${JSON.stringify(props[k]?.type ?? "string")}, required: ${reqSet.has(k)} },`,
+            )
+            .join("\n")}\n    },`
+        : "";
+    const confirmLine =
+      entry.descriptor.requiresConfirmation === true
+        ? `\n    confirm: true,`
+        : "";
+    const callArgs = entry.passRawObject
+      ? `(input as Record<string, any>)`
+      : entry.paramNames
+          .map((name) => `(input as Record<string, any>)?.[${JSON.stringify(name)}]`)
+          .join(", ");
+
+    if (useLazy) {
+      const targetCall =
+        entry.sourceKind === "store" && entry.storeExportName
+          ? `mod.${entry.storeExportName}().${entry.exportName}(${callArgs})`
+          : `mod.${entry.exportName}(${callArgs})`;
+      bindingEntries.push(
+        `  ${JSON.stringify(entry.descriptor.name)}: {\n    description: ${JSON.stringify(entry.descriptor.description)},${paramsBlock}${confirmLine}\n    handler: async (input: Record<string, unknown>) => {\n      const mod = await import(${JSON.stringify(importSpec)});\n      return ${targetCall};\n    },\n  },`,
+      );
+    } else if (entry.sourceKind === "store" && entry.storeExportName) {
       let symbols = importMap.get(importSpec);
       if (!symbols) {
         symbols = new Set();
         importMap.set(importSpec, symbols);
       }
-      symbols.add(cand.storeExportName);
-
-      const validParams = cand.params.filter((p) => p.name && p.type !== "object");
-      const paramsBlock =
-        validParams.length > 0
-          ? `\n    params: {\n${validParams
-              .map(
-                (p) =>
-                  `      ${JSON.stringify(p.name)}: { type: ${JSON.stringify(mapScannedParamType(p.type))}, required: ${p.required} },`,
-              )
-              .join("\n")}\n    },`
-          : "";
-      const callArgs = cand.params
-        .map((p) => `(input as Record<string, any>)?.[${JSON.stringify(p.name)}]`)
-        .join(", ");
-
+      symbols.add(entry.storeExportName);
       bindingEntries.push(
-        `  ${JSON.stringify(toolName)}: {\n    description: ${JSON.stringify(desc)},${paramsBlock}${confirmLine}\n    handler: (input: Record<string, unknown>) => ${cand.storeExportName}().${cand.name}(${callArgs}),\n  },`,
+        `  ${JSON.stringify(entry.descriptor.name)}: {\n    description: ${JSON.stringify(entry.descriptor.description)},${paramsBlock}${confirmLine}\n    handler: (input: Record<string, unknown>) => ${entry.storeExportName}().${entry.exportName}(${callArgs}),\n  },`,
       );
     } else {
       aliasCounter += 1;
-      const localAlias = `__sp_${cand.name}_${aliasCounter}`;
+      const localAlias = `__sp_${entry.exportName}_${aliasCounter}`;
       let symbols = importMap.get(importSpec);
       if (!symbols) {
         symbols = new Set();
         importMap.set(importSpec, symbols);
       }
-      symbols.add(`${cand.name} as ${localAlias}`);
-
+      symbols.add(`${entry.exportName} as ${localAlias}`);
       bindingEntries.push(
-        `  ${JSON.stringify(toolName)}: {\n    description: ${JSON.stringify(desc)},${confirmLine}\n    handler: ${localAlias},\n  },`,
+        `  ${JSON.stringify(entry.descriptor.name)}: {\n    description: ${JSON.stringify(entry.descriptor.description)},${paramsBlock}${confirmLine}\n    handler: ${localAlias},\n  },`,
       );
     }
-
-    generatedTools.push(toolName);
   }
 
   const importLines: string[] = [
     `// AUTO-GENERATED BY \`spotlight generate\` — DO NOT EDIT DIRECTLY.`,
+    `// Prefer Vite \`spotlight()\` virtual catalog (` + "`virtual:spotlight/catalog`" + `) for zero-file HMR.`,
     `// Place custom descriptions, exclusions, and \`confirm: true\` write promotions in \`spotlight.config.ts\`.`,
     `import { defineSpotlightBindings } from ${JSON.stringify(runtimeImport)};`,
   ];
@@ -1780,11 +2165,19 @@ export function generateProjectBindings(
     );
   }
 
-  if (blockedGated.length > 0) {
+  if (catalog.skippedUncertain.length > 0) {
     importLines.push(
       "",
-      `// GATED mutations blocked by default (${blockedGated.length}):`,
-      ...blockedGated.slice(0, 20).map((g) => `//   - ${g}`),
+      `// UNCERTAIN candidates held for human review (${catalog.skippedUncertain.length}):`,
+      ...catalog.skippedUncertain.slice(0, 15).map((u) => `//   - ${u}`),
+    );
+  }
+
+  if (catalog.blockedGated.length > 0) {
+    importLines.push(
+      "",
+      `// GATED mutations blocked by default (${catalog.blockedGated.length}):`,
+      ...catalog.blockedGated.slice(0, 20).map((g) => `//   - ${g}`),
     );
   }
 
@@ -1799,9 +2192,10 @@ export function generateProjectBindings(
 
   return {
     code,
-    generatedTools,
-    skippedExcluded,
-    blockedGated,
+    generatedTools: catalog.entries.map((e) => e.descriptor.name),
+    skippedExcluded: catalog.skippedExcluded,
+    skippedUncertain: catalog.skippedUncertain,
+    blockedGated: catalog.blockedGated,
   };
 }
 

@@ -43,7 +43,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import {
+  computed,
+  defineAsyncComponent,
+  nextTick,
+  onMounted,
+  onUnmounted,
+  ref,
+  watch,
+} from "vue";
 import {
   VoiceTurnController,
   drainSpokenClips,
@@ -72,8 +80,9 @@ import { microphoneAccessMessage } from "../avatar/voice/micAccess.js";
 import { usePhoneVoicePairing } from "../avatar/voice/usePhoneVoicePairing.js";
 import { useAgentSessionStore } from "../session/agentSession.js";
 import SpotlightRoot from "./SpotlightRoot.vue";
-import Live2dPanel from "./Live2dPanel.vue";
 import { useLive2dOverlayStore } from "../store/live2dOverlayStore.js";
+
+const Live2dPanel = defineAsyncComponent(() => import("./Live2dPanel.vue"));
 import { useLive2dSpeechStore } from "../store/live2dSpeechStore.js";
 import { useLive2dVoiceChannelStore } from "../store/live2dVoiceChannelStore.js";
 import { devWarn } from "../utils/devConsole.js";

@@ -1,4 +1,5 @@
 import type { App, InjectionKey } from "vue";
+import { createPinia, getActivePinia } from "pinia";
 import {
   createClientToolManifest,
   createClientToolRegistry,
@@ -162,6 +163,13 @@ export function resetSpotlightRuntimeForTests(): void {
 export const SpotlightVue = {
   install(appValue: unknown, options: SpotlightVuePluginOptions): void {
     const app = appValue as App;
+    const globalProps = (app.config?.globalProperties ?? {}) as Record<
+      string,
+      unknown
+    >;
+    if (!globalProps.$pinia && !getActivePinia()) {
+      app.use(createPinia());
+    }
     app.directive("spotlight", vSpotlight);
 
     const config = defineSpotlightConfig(
@@ -255,7 +263,15 @@ export const SpotlightVue = {
     app.provide(SPOTLIGHT_CLIENT_TOOLS_KEY, clientTools);
     app.provide(SPOTLIGHT_APP_CLIENT_KEY, appClient);
 
-    app.config.globalProperties.$spotlightEnabled = options.enabled !== false;
+    const resolvedMode =
+      options.enabled === false || options.mode === "headless"
+        ? "headless"
+        : options.mode ??
+          (options.avatarEnabled === true || options.voice?.enabled === true
+            ? "full"
+            : "lite");
+    app.config.globalProperties.$spotlightEnabled = resolvedMode !== "headless";
+    app.config.globalProperties.$spotlightMode = resolvedMode;
     app.config.globalProperties.$spotlightAvatarEnabled =
       options.avatarEnabled === true;
 

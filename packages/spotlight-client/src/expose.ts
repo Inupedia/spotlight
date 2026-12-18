@@ -1,4 +1,5 @@
 import type {
+  FrontendToolDescriptorV1,
   JsonSchemaV1,
   ToolReplayPolicyV1,
   ToolRiskLevelV1,
@@ -163,7 +164,18 @@ export function normalizeActionEntries(
 }
 
 const autoDiscoveredTools = new Map<string, ClientTool<any, any>>();
+const autoDiscoveredPriorities = new Map<string, "auto" | "manual">();
 const autoDiscoveredListeners = new Set<(tool: ClientTool<any, any>) => void>();
+
+export interface RegisterAutoDiscoveredToolOptions {
+  /**
+   * Registration precedence:
+   * - `"manual"` (default): explicit `@spotlight`, `spotlightExpose`, or `defineSpotlightBindings`
+   * - `"auto"`: build-time `virtual:spotlight/catalog` L2 auto-discovered bindings
+   * Manual bindings always override auto bindings, while auto bindings never clobber manual ones.
+   */
+  priority?: "auto" | "manual";
+}
 
 /**
  * Runtime hook called by `@spotlight` JSDoc / `spotlightExpose()` Vite transforms
@@ -171,13 +183,82 @@ const autoDiscoveredListeners = new Set<(tool: ClientTool<any, any>) => void>();
  */
 export function registerAutoDiscoveredTool<TInput = any, TOutput = any>(
   tool: ClientTool<TInput, TOutput>,
+  options?: RegisterAutoDiscoveredToolOptions,
 ): ClientTool<TInput, TOutput> {
   const name = tool[CLIENT_TOOL_META].name;
+  const priority = options?.priority ?? "manual";
+  const existingPriority = autoDiscoveredPriorities.get(name);
+  if (priority === "auto" && existingPriority === "manual") {
+    return (autoDiscoveredTools.get(name) as ClientTool<TInput, TOutput>) ?? tool;
+  }
   autoDiscoveredTools.set(name, tool);
+  autoDiscoveredPriorities.set(name, priority);
   for (const listener of autoDiscoveredListeners) {
     listener(tool);
   }
   return tool;
+}
+
+/**
+ * Registers a pure metadata descriptor backed by a lazy dynamic `import()` handler.
+ * Keeps heavy host modules (GIS, BIM, ECharts, video players, lazy route services)
+ * completely out of the startup dependency graph until the tool is actually invoked.
+ */
+export function registerLazyAutoDiscoveredTool<TInput = any, TOutput = any>(
+  descriptor: FrontendToolDescriptorV1,
+  lazyLoader: (
+    input: TInput,
+    ctx?: ClientToolExecutionContext,
+  ) => Promise<TOutput> | TOutput,
+  options?: RegisterAutoDiscoveredToolOptions,
+): ClientTool<TInput, TOutput> {
+  let lazyToolRef: ClientTool<TInput, TOutput> | null = null;
+  const lazyTool = defineTool<TInput, TOutput>({
+    name: descriptor.name,
+    version: descriptor.version,
+    description: descriptor.description,
+    namespace: descriptor.namespace,
+    tier: descriptor.tier,
+    sideEffect: descriptor.sideEffect,
+    replayPolicy: descriptor.replayPolicy,
+    riskLevel: descriptor.riskLevel,
+    requiresConfirmation: descriptor.requiresConfirmation,
+    deferLoading: descriptor.deferLoading,
+    schema: {
+      input: descriptor.inputSchema,
+      ...(descriptor.outputSchema ? { output: descriptor.outputSchema } : {}),
+    },
+    handler: async (input, ctx) => {
+      const current = autoDiscoveredTools.get(descriptor.name);
+      if (current && current !== lazyToolRef) {
+        return current(input, ctx);
+      }
+      return lazyLoader(input, ctx);
+    },
+  });
+  lazyToolRef = lazyTool;
+  return registerAutoDiscoveredTool(lazyTool, options);
+}
+
+/**
+ * Invokes an auto-discovered tool after its owning chunk has been dynamically imported.
+ */
+export async function invokeRegisteredAutoDiscoveredTool<
+  TInput = any,
+  TOutput = any,
+>(
+  toolName: string,
+  input: TInput,
+  ctx?: ClientToolExecutionContext,
+  avoidRef?: ClientTool<any, any> | null,
+): Promise<TOutput> {
+  const registered = autoDiscoveredTools.get(toolName);
+  if (!registered || (avoidRef && registered === avoidRef)) {
+    throw new Error(
+      `Lazy Spotlight module loaded, but tool "${toolName}" did not register a runtime implementation.`,
+    );
+  }
+  return registered(input, ctx);
 }
 
 export function getAutoDiscoveredTools(): ClientTool<any, any>[] {
@@ -195,6 +276,7 @@ export function onAutoDiscoveredTool(
 
 export function clearAutoDiscoveredToolsForTests(): void {
   autoDiscoveredTools.clear();
+  autoDiscoveredPriorities.clear();
 }
 
 /**
