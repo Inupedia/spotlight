@@ -509,7 +509,7 @@ describe("Spotlight 1.0 Server Acceptance Suite (#4, #5, #6, #10)", () => {
       llmAdapter: adapter,
       sessionsDir: dir,
       maxLiveSessions: 2,
-      sessionIdleTtlMs: 50,
+      sessionIdleTtlMs: 5_000,
     });
 
     const sendPrompt = async (
@@ -546,12 +546,11 @@ describe("Spotlight 1.0 Server Acceptance Suite (#4, #5, #6, #10)", () => {
 
       // Now sweeping enforces maxLiveSessions=2 by evicting oldest idle session
       await runtime.evictIdleSessions();
-      expect(runtime.liveSessionCount()).toBeLessThanOrEqual(2);
+      expect(runtime.liveSessionCount()).toBe(2);
 
-      // Wait past sessionIdleTtlMs and sweep remaining idle sessions
-      await new Promise((r) => setTimeout(r, 70));
-      const evicted = await runtime.evictIdleSessions();
-      expect(evicted).toBeGreaterThanOrEqual(1);
+      // Advance virtual clock past sessionIdleTtlMs=5000ms (deterministic, zero timer race)
+      const evicted = await runtime.evictIdleSessions(Date.now() + 10_000);
+      expect(evicted).toBe(2);
       expect(runtime.liveSessionCount()).toBe(0);
 
       // Re-acquiring thread-A transparently resumes conversation history from SQLite!
