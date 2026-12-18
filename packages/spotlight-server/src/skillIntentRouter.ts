@@ -54,35 +54,101 @@ function inferReadOnlyTool(
   return null;
 }
 
+type InputPropertySchema = {
+  type?: unknown;
+  enum?: unknown;
+};
+
+function isFreeFormStringProperty(
+  schema: InputPropertySchema | undefined,
+): boolean {
+  return schema?.type === "string" && !Array.isArray(schema.enum);
+}
+
 function requiredStringInputKeys(tool: FrontendToolDescriptorV1): string[] {
   const schema = tool.inputSchema as {
-    properties?: Record<string, { type?: unknown }>;
+    properties?: Record<string, InputPropertySchema>;
     required?: unknown;
   };
   const required = Array.isArray(schema.required)
     ? schema.required.filter((key): key is string => typeof key === "string")
     : [];
   const properties = schema.properties ?? {};
-  return required.filter((key) => properties[key]?.type === "string");
+  return required.filter((key) => isFreeFormStringProperty(properties[key]));
 }
 
 function targetStringInputKey(
   tool: FrontendToolDescriptorV1,
 ): string | undefined {
-  const required = requiredStringInputKeys(tool);
-  if (required.length === 1) return required[0];
   const properties =
     tool.inputSchema?.properties &&
     typeof tool.inputSchema.properties === "object"
-      ? (tool.inputSchema.properties as Record<string, { type?: unknown }>)
+      ? (tool.inputSchema.properties as Record<string, InputPropertySchema>)
       : {};
+  const resourceKey = tool.resource?.inputKey;
+  if (resourceKey && isFreeFormStringProperty(properties[resourceKey])) {
+    return resourceKey;
+  }
+  const required = requiredStringInputKeys(tool);
+  if (required.length === 1) return required[0];
   const stringKeys = Object.entries(properties)
-    .filter(([, schema]) => schema?.type === "string")
+    .filter(([, schema]) => isFreeFormStringProperty(schema))
     .map(([key]) => key);
   const preferred = ["name", "target", "query", "title", "label"];
   return (
     preferred.find((key) => stringKeys.includes(key)) ??
     (stringKeys.length === 1 ? stringKeys[0] : undefined)
+  );
+}
+
+function hasExistingTargetInput(
+  tool: FrontendToolDescriptorV1,
+  currentInput?: Record<string, unknown>,
+): boolean {
+  if (!currentInput) return false;
+  const properties =
+    tool.inputSchema?.properties &&
+    typeof tool.inputSchema.properties === "object"
+      ? (tool.inputSchema.properties as Record<string, InputPropertySchema>)
+      : {};
+  return Object.entries(currentInput).some(
+    ([key, value]) =>
+      isFreeFormStringProperty(properties[key]) &&
+      typeof value === "string" &&
+      value.trim().length > 0,
+  );
+}
+
+function isCatalogOpenerTool(tool: FrontendToolDescriptorV1): boolean {
+  return (
+    tool.sideEffect !== "none" &&
+    !targetStringInputKey(tool) &&
+    CATALOG_TOOL_DESCRIPTION_PATTERN.test(tool.description)
+  );
+}
+
+function isParameterlessReadTool(tool: FrontendToolDescriptorV1): boolean {
+  return tool.sideEffect === "none" && !targetStringInputKey(tool);
+}
+
+function isSoleNonCatalogActionTool(
+  skill: SpotlightSkill,
+  openTool: FrontendToolDescriptorV1,
+  clientTools: FrontendToolDescriptorV1[],
+): boolean {
+  const nonCatalogActions = toolsForSkill(skill, clientTools).filter(
+    (tool) => tool.sideEffect !== "none" && !isCatalogOpenerTool(tool),
+  );
+  return (
+    nonCatalogActions.length === 1 &&
+    nonCatalogActions[0]?.name === openTool.name
+  );
+}
+
+function isDeterministicToolRoute(route: SkillRouteResult): boolean {
+  return (
+    route.reason.startsWith("Exact consumer tool example matched ") ||
+    route.reason.startsWith("Deterministic named target matched ")
   );
 }
 
@@ -120,7 +186,7 @@ export function extractOpenTargetName(question: string): string | undefined {
     .trim()
     .replace(/^(请|帮我|给我|please\s+|could you\s+|can you\s+)?/iu, "")
     .replace(
-      /^(?:我)?(?:想看(?:(?:一)?下)?|看(?:一)?下|看看|查看|打开|显示|播放|进入|定位|open|show|view|play|navigate to|go to)\s*/iu,
+      /^(?:我)?(?:想看(?:(?:一)?下)?|看(?:一)?下|看看|查看|打开|显示|播放|进入|定位(?:到)?|open|show|view|play|navigate to|go to)\s*/iu,
       "",
     )
     .trim();
@@ -137,6 +203,7 @@ function buildTargetInput(
   question: string,
   currentInput?: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
+  if (hasExistingTargetInput(tool, currentInput)) return currentInput;
   const target = extractOpenTargetName(question);
   if (!target) return currentInput;
   const key = targetStringInputKey(tool);
@@ -163,8 +230,12 @@ export function enrichSkillToolRoute(
   const skill = matched[0];
   const openIntent = hasOpenTargetIntent(question);
   const listIntent = isSkillListQuery(question);
+  const selected = route.requestedToolNames[0];
+  const selectedTool = selected ? registered.get(selected) : undefined;
+  const lockSelectedTool =
+    Boolean(selectedTool) && isDeterministicToolRoute(route);
 
-  if (listIntent) {
+  if (listIntent && !lockSelectedTool) {
     const readTool = inferReadOnlyTool([skill], clientTools);
     if (readTool && registered.has(readTool)) {
       return {
@@ -178,14 +249,37 @@ export function enrichSkillToolRoute(
 
   if (openIntent) {
     const openTool = inferOpenTool(skill, clientTools);
+    if (lockSelectedTool && selectedTool) {
+      const shouldFillTarget =
+        selectedTool.resource?.operation === "action" ||
+        (selected === openTool?.name &&
+          requiredStringInputKeys(selectedTool).length === 1);
+      if (shouldFillTarget) {
+        const enrichedInput = buildTargetInput(
+          selectedTool,
+          question,
+          route.toolInput,
+        );
+        if (enrichedInput !== route.toolInput) {
+          return {
+            ...route,
+            toolInput: enrichedInput,
+            reason: `${route.reason} Generic named-target intent → ${selectedTool.name}.`,
+          };
+        }
+      }
+      return route;
+    }
+
     if (openTool) {
-      const selected = route.requestedToolNames[0];
-      const selectedTool = selected ? registered.get(selected) : undefined;
+      const canTargetOpenTool = Boolean(targetStringInputKey(openTool));
       const shouldCorrect =
-        !selectedTool ||
-        selectedTool.sideEffect === "none" ||
-        CATALOG_TOOL_DESCRIPTION_PATTERN.test(selectedTool.description) ||
-        !OPEN_TOOL_NAME_PATTERN.test(selectedTool.name);
+        canTargetOpenTool &&
+        ((!selectedTool &&
+          isSoleNonCatalogActionTool(skill, openTool, clientTools)) ||
+          (selectedTool !== undefined &&
+            (isParameterlessReadTool(selectedTool) ||
+              isCatalogOpenerTool(selectedTool))));
       if (shouldCorrect || selected === openTool.name) {
         return {
           ...route,

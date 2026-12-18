@@ -561,4 +561,317 @@ describe("LangChain intent router", () => {
     expect(decision.route).toBe("action");
     expect(decision.requestedToolNames).toEqual(["getVideoInfo"]);
   });
+
+  it("keeps exact setEcologyLayersAllVisibility and startTunnelSegmentRoam instead of hijacking to sibling focus/enter tools", async () => {
+    const ecologyModel = new FakeToolCallingModel({
+      structuredResponse: {
+        toolName: "setEcologyLayersAllVisibility",
+        toolInput: { visible: true },
+      },
+    });
+    const ecologyRouter = new LangChainIntentRouter(ecologyModel);
+    const ecologyDecision = await ecologyRouter.route(
+      "显示全部生态敏感区",
+      [
+        {
+          name: "setEcologyLayersAllVisibility",
+          version: "1.0.0",
+          description: "一键显示或隐藏全部生态敏感区图层",
+          inputSchema: {
+            type: "object",
+            properties: { visible: { type: "boolean" } },
+            required: ["visible"],
+            additionalProperties: false,
+          },
+          sideEffect: "ui",
+          replayPolicy: "never",
+          riskLevel: "low",
+        },
+        {
+          name: "focusConstructionDept",
+          version: "1.0.0",
+          description: "显示施工项目部图层并飞向定位指定施工项目部",
+          inputSchema: {
+            type: "object",
+            properties: { name: { type: "string" } },
+            required: ["name"],
+            additionalProperties: false,
+          },
+          sideEffect: "ui",
+          replayPolicy: "never",
+          riskLevel: "low",
+        },
+      ],
+      [
+        {
+          name: "skill.layer.control",
+          description: "图层与图例控制",
+          allowedTools: [
+            "setEcologyLayersAllVisibility",
+            "focusConstructionDept",
+          ],
+          responseStrategy: "tool_answer",
+          toolExamples: [
+            {
+              example: "显示全部生态敏感区",
+              toolName: "setEcologyLayersAllVisibility",
+            },
+          ],
+        },
+      ],
+    );
+
+    expect(ecologyDecision).toMatchObject({
+      route: "action",
+      requestedToolNames: ["setEcologyLayersAllVisibility"],
+      requestedToolInput: { visible: true },
+      matchedSkillNames: ["skill.layer.control"],
+    });
+
+    const roamModel = new FakeToolCallingModel({
+      structuredResponse: {
+        toolName: "startTunnelSegmentRoam",
+        toolInput: { segment: 1 },
+      },
+    });
+    const roamRouter = new LangChainIntentRouter(roamModel);
+    const roamDecision = await roamRouter.route(
+      "播放隧洞第一段漫游",
+      [
+        {
+          name: "enterMainTunnelRoam",
+          version: "1.0.0",
+          description: "打开隧洞全线三维漫游",
+          inputSchema: {
+            type: "object",
+            properties: { fromLudingsIntake: { type: "boolean" } },
+            additionalProperties: false,
+          },
+          sideEffect: "ui",
+          replayPolicy: "never",
+          riskLevel: "low",
+        },
+        {
+          name: "startTunnelSegmentRoam",
+          version: "1.0.0",
+          description: "播放分段漫游",
+          inputSchema: {
+            type: "object",
+            properties: { segment: { type: "integer", enum: [1, 2, 3] } },
+            required: ["segment"],
+            additionalProperties: false,
+          },
+          sideEffect: "ui",
+          replayPolicy: "never",
+          riskLevel: "low",
+        },
+      ],
+      [
+        {
+          name: "skill.tunnel.roam",
+          description: "二郎山隧洞全线漫游",
+          allowedTools: ["enterMainTunnelRoam", "startTunnelSegmentRoam"],
+          responseStrategy: "tool_answer",
+          toolExamples: [
+            {
+              example: "播放隧洞第一段漫游",
+              toolName: "startTunnelSegmentRoam",
+            },
+          ],
+        },
+      ],
+    );
+
+    expect(roamDecision).toMatchObject({
+      route: "action",
+      requestedToolNames: ["startTunnelSegmentRoam"],
+      requestedToolInput: { segment: 1 },
+      matchedSkillNames: ["skill.tunnel.roam"],
+    });
+  });
+
+  it("extracts optional parameters for exact tool examples and keeps enum optional fields valid", async () => {
+    const envModel = new FakeToolCallingModel({
+      structuredResponse: {
+        toolName: "adjustLudingEnvironment",
+        toolInput: { hour: 17 },
+      },
+    });
+    const envRouter = new LangChainIntentRouter(envModel);
+    const envDecision = await envRouter.route(
+      "把泸定实景太阳时间调到17点",
+      [
+        {
+          name: "adjustLudingEnvironment",
+          version: "1.0.0",
+          description: "调整泸定实景环境参数",
+          inputSchema: {
+            type: "object",
+            properties: { hour: { type: "number" } },
+            additionalProperties: false,
+          },
+          sideEffect: "ui",
+          replayPolicy: "never",
+          riskLevel: "low",
+        },
+      ],
+      [
+        {
+          name: "skill.luding.preview",
+          description: "泸定三维实景",
+          allowedTools: ["adjustLudingEnvironment"],
+          responseStrategy: "tool_answer",
+          toolExamples: [
+            {
+              example: "把泸定实景太阳时间调到17点",
+              toolName: "adjustLudingEnvironment",
+            },
+          ],
+        },
+      ],
+    );
+
+    expect(envDecision).toMatchObject({
+      route: "action",
+      requestedToolNames: ["adjustLudingEnvironment"],
+      requestedToolInput: { hour: 17 },
+    });
+
+    const companyModel = new FakeToolCallingModel({
+      structuredResponse: {
+        toolName: "openParticipantCompanyDetail",
+        toolInput: {},
+      },
+    });
+    const companyRouter = new LangChainIntentRouter(companyModel);
+    const companyDecision = await companyRouter.route(
+      "查看参建单位详情",
+      [
+        {
+          name: "openParticipantCompanyDetail",
+          version: "1.0.0",
+          description: "打开参建单位详情弹窗",
+          inputSchema: {
+            type: "object",
+            properties: {
+              category: {
+                type: "string",
+                enum: ["total", "设计单位", "监理单位", "施工单位", "其他单位"],
+              },
+            },
+            additionalProperties: false,
+          },
+          sideEffect: "ui",
+          replayPolicy: "never",
+          riskLevel: "low",
+        },
+      ],
+      [
+        {
+          name: "skill.project.overview",
+          description: "工程总览",
+          allowedTools: ["openParticipantCompanyDetail"],
+          responseStrategy: "tool_answer",
+          toolExamples: [
+            {
+              example: "查看参建单位详情",
+              toolName: "openParticipantCompanyDetail",
+            },
+          ],
+        },
+      ],
+    );
+
+    expect(companyDecision).toMatchObject({
+      route: "action",
+      requestedToolNames: ["openParticipantCompanyDetail"],
+      requestedToolInput: {},
+    });
+  });
+
+  it("lets a full-sentence exact tool example override a conflicting named-target catalog substring match", async () => {
+    const model = new FakeToolCallingModel({
+      structuredResponse: {
+        toolName: "video_search",
+        toolInput: { query: "钢筋棚加工区2" },
+      },
+    });
+    const router = new LangChainIntentRouter(model, {
+      namedTargetCatalogs: [
+        {
+          skillName: "skill.monitoring",
+          toolName: "playVideoFullscreen",
+          inputKey: "query",
+          targets: [
+            {
+              id: "v6",
+              name: "钢筋棚加工区2",
+              aliases: ["钢筋棚加工区2"],
+            },
+          ],
+        },
+      ],
+    });
+    const decision = await router.route(
+      "我想看一下钢筋棚加工区2是否可播放",
+      [
+        {
+          name: "video_search",
+          namespace: "video",
+          version: "1.0.0",
+          description: "Search video channels and availability.",
+          inputSchema: {
+            type: "object",
+            properties: { query: { type: "string" } },
+            additionalProperties: false,
+          },
+          sideEffect: "none",
+          replayPolicy: "safe",
+          riskLevel: "low",
+          resource: { namespace: "video", operation: "search", inputKey: "query" },
+        },
+        {
+          name: "playVideoFullscreen",
+          namespace: "video",
+          version: "1.0.0",
+          description: "播放用户指定的可用视频监控",
+          inputSchema: {
+            type: "object",
+            properties: { query: { type: "string", minLength: 1 } },
+            required: ["query"],
+            additionalProperties: false,
+          },
+          sideEffect: "ui",
+          replayPolicy: "safe",
+          riskLevel: "low",
+          resource: {
+            namespace: "video",
+            operation: "action",
+            action: "play",
+            inputKey: "query",
+          },
+        },
+      ],
+      [
+        {
+          name: "skill.monitoring",
+          description: "现场监控",
+          allowedTools: ["video_search", "playVideoFullscreen"],
+          responseStrategy: "tool_answer",
+          toolExamples: [
+            {
+              example: "我想看一下钢筋棚加工区2是否可播放",
+              toolName: "video_search",
+            },
+          ],
+        },
+      ],
+    );
+
+    expect(decision).toMatchObject({
+      route: "action",
+      requestedToolNames: ["video_search"],
+      requestedToolInput: { query: "钢筋棚加工区2" },
+    });
+  });
 });

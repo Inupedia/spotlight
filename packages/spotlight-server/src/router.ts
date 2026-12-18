@@ -88,6 +88,25 @@ function isUnresolvedReferentialTarget(target: string): boolean {
   );
 }
 
+const TRAILING_VERB_PARTICLE_ONLY =
+  /^(?:一下|出来|上去|下去|进去|过来|掉|了|吧|呢|吗)$/u;
+
+function extractPreVerbalTarget(prefix: string): string {
+  return prefix
+    .trim()
+    .replace(/^[，,：:\s]+|[，,：:\s]+$/gu, "")
+    .replace(
+      /^(?:(?:请|帮我|给我|帮忙|麻烦|我想|我要|能否|能不能|可以|please|could you|can you)\s*)+/iu,
+      "",
+    )
+    .replace(/^(?:把|将)\s*/u, "")
+    .replace(
+      /\s*(?:是否(?:可以|能够|可|能)?|能不能|能否|可以|能够|都|全|全部|给|重新|再|先|一下)+$/u,
+      "",
+    )
+    .trim();
+}
+
 export function hasUnresolvedExplicitActionTarget(
   question: string,
   actionEvidence: string,
@@ -99,12 +118,15 @@ export function hasUnresolvedExplicitActionTarget(
   const lowerEvidence = actionEvidence.toLocaleLowerCase();
   const evidenceIndex = lowerQuestion.indexOf(lowerEvidence);
   if (evidenceIndex < 0) return false;
-  const target = question
+  const rawAfter = question
     .slice(evidenceIndex + actionEvidence.length)
     .trim()
     .replace(/^[，,：:\s]+|[。.!！?？]+$/gu, "")
     .replace(/^(?:(?:给|到|至|向)\s*|(?:to|into|toward|towards)\s+)/iu, "")
     .trim();
+  const after = TRAILING_VERB_PARTICLE_ONLY.test(rawAfter) ? "" : rawAfter;
+  const target =
+    after || extractPreVerbalTarget(question.slice(0, evidenceIndex));
   if (!target) return true;
   if (context?.isReferential === true) return true;
   return isUnresolvedReferentialTarget(target);
@@ -367,7 +389,16 @@ export class LangChainIntentRouter implements IntentRouter {
     const missing = required.filter(
       (field) => !hasUsableRequiredValue(route.toolInput?.[field]),
     );
-    if (missing.length === 0) return route;
+    const hasExtractedInput =
+      route.toolInput !== undefined &&
+      Object.keys(route.toolInput).some(
+        (field) => route.toolInput?.[field] !== undefined,
+      );
+    const needsOptionalExtraction =
+      missing.length === 0 &&
+      !hasExtractedInput &&
+      toolSchemaHasInputProperties(tool);
+    if (missing.length === 0 && !needsOptionalExtraction) return route;
     const matchedSkill = skills.find((skill) =>
       route.matchedSkillNames.includes(skill.name),
     );
@@ -543,13 +574,23 @@ export class LangChainIntentRouter implements IntentRouter {
     }
 
     if (skills.length > 0) {
+      const exactToolRoute = routeViaExactToolExample(
+        question,
+        clientTools,
+        skills,
+      );
       const namedTargetRoute = routeViaNamedTargetCatalog(
         question,
         clientTools,
         skills,
         this.options.namedTargetCatalogs ?? [],
       );
-      if (namedTargetRoute) {
+      if (
+        namedTargetRoute &&
+        (!exactToolRoute ||
+          exactToolRoute.requestedToolNames[0] ===
+            namedTargetRoute.requestedToolNames[0])
+      ) {
         const decision = await this.decisionFromSkillRoute(
           question,
           skills,
@@ -561,11 +602,6 @@ export class LangChainIntentRouter implements IntentRouter {
           applyToolInputCompletenessFence(decision, clientTools),
         );
       }
-      const exactToolRoute = routeViaExactToolExample(
-        question,
-        clientTools,
-        skills,
-      );
       if (exactToolRoute) {
         const completedExactToolRoute = await this.completeExactToolRoute(
           question,

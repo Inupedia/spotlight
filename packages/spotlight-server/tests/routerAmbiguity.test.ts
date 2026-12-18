@@ -140,6 +140,35 @@ describe("referential action routing", () => {
         "退回",
       ),
     ).toBe(false);
+    expect(
+      hasUnresolvedExplicitActionTarget("把所有生态敏感区都打开", "打开"),
+    ).toBe(false);
+    expect(
+      hasUnresolvedExplicitActionTarget("把南干线图层打开", "打开"),
+    ).toBe(false);
+    expect(
+      hasUnresolvedExplicitActionTarget("把泸定环境面板打开", "打开"),
+    ).toBe(false);
+    expect(
+      hasUnresolvedExplicitActionTarget(
+        "我想看一下钢筋棚加工区2是否可播放",
+        "播放",
+      ),
+    ).toBe(false);
+    expect(hasUnresolvedExplicitActionTarget("把南干线显示出来", "显示")).toBe(
+      false,
+    );
+  });
+
+  it("still clarifies pre-verbal unresolved pronouns and bare polite verbs", () => {
+    expect(hasUnresolvedExplicitActionTarget("把那个打开", "打开")).toBe(true);
+    expect(hasUnresolvedExplicitActionTarget("把那个医生删除", "删除")).toBe(
+      true,
+    );
+    expect(hasUnresolvedExplicitActionTarget("把那个显示出来", "显示")).toBe(
+      true,
+    );
+    expect(hasUnresolvedExplicitActionTarget("帮我打开一下", "打开")).toBe(true);
   });
 
   it("does not force clarification when conversational context can resolve the reference", () => {

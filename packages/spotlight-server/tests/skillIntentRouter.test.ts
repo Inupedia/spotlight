@@ -431,4 +431,420 @@ describe("skill tool route enrichment", () => {
     expect(catalog[0]?.capabilityExamples).toContain("我想看一下钢筋棚加工区2");
     expect(catalog[0]?.capabilityExamples).toHaveLength(6);
   });
+
+  it("never overwrites sibling set*/start* UI tools with a focus*/enter*/open* tool", () => {
+    const layerSkill = {
+      name: "skill.layer.control",
+      description: "图层与图例控制",
+      allowedTools: [
+        "setGeojsonVisibility",
+        "setEcologyLayersAllVisibility",
+        "focusConstructionDept",
+        "closeEcologyInfoPopup",
+        "setLegendVisibility",
+      ],
+      responseStrategy: "tool_answer" as const,
+    };
+    const layerTools = [
+      {
+        name: "setGeojsonVisibility",
+        version: "1.0.0",
+        description: "设置主场景地图图层显隐",
+        inputSchema: {
+          type: "object" as const,
+          properties: {
+            key: { type: "string" },
+            visible: { type: "boolean" },
+          },
+          required: ["key", "visible"],
+        },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+      {
+        name: "setEcologyLayersAllVisibility",
+        version: "1.0.0",
+        description: "一键显示（true）或隐藏（false）全部 10 个生态敏感区图层。",
+        inputSchema: {
+          type: "object" as const,
+          properties: { visible: { type: "boolean" } },
+          required: ["visible"],
+        },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+      {
+        name: "focusConstructionDept",
+        version: "1.0.0",
+        description: "显示施工项目部图层并飞向定位指定施工项目部。",
+        inputSchema: {
+          type: "object" as const,
+          properties: { name: { type: "string" } },
+          required: ["name"],
+        },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+      {
+        name: "closeEcologyInfoPopup",
+        version: "1.0.0",
+        description: "关闭生态弹窗",
+        inputSchema: { type: "object" as const, properties: {} },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+      {
+        name: "setLegendVisibility",
+        version: "1.0.0",
+        description: "展开或收起左下角地图图例",
+        inputSchema: {
+          type: "object" as const,
+          properties: { visible: { type: "boolean" } },
+          required: ["visible"],
+        },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+    ];
+
+    const ecologyRoute = enrichSkillToolRoute(
+      "显示全部生态敏感区",
+      {
+        route: "action",
+        matchedSkillNames: ["skill.layer.control"],
+        requestedToolNames: ["setEcologyLayersAllVisibility"],
+        toolInput: { visible: true },
+        confidence: 0.96,
+        reason: "model selected setEcologyLayersAllVisibility",
+      },
+      [layerSkill],
+      layerTools,
+    );
+    expect(ecologyRoute.requestedToolNames).toEqual([
+      "setEcologyLayersAllVisibility",
+    ]);
+    expect(ecologyRoute.toolInput).toEqual({ visible: true });
+
+    const geojsonRoute = enrichSkillToolRoute(
+      "显示南干线图层",
+      {
+        route: "action",
+        matchedSkillNames: ["skill.layer.control"],
+        requestedToolNames: ["setGeojsonVisibility"],
+        toolInput: { key: "南干线", visible: true },
+        confidence: 0.96,
+        reason: "model selected setGeojsonVisibility",
+      },
+      [layerSkill],
+      layerTools,
+    );
+    expect(geojsonRoute.requestedToolNames).toEqual(["setGeojsonVisibility"]);
+    expect(geojsonRoute.toolInput).toEqual({ key: "南干线", visible: true });
+
+    const deferredRoute = enrichSkillToolRoute(
+      "打开大熊猫国家公园图层",
+      {
+        route: "action",
+        matchedSkillNames: ["skill.layer.control"],
+        requestedToolNames: [],
+        confidence: 0.9,
+        reason: "defer tool choice to selectSkillTool",
+      },
+      [layerSkill],
+      layerTools,
+    );
+    expect(deferredRoute.requestedToolNames).toEqual([]);
+
+    const focusRoute = enrichSkillToolRoute(
+      "定位到中铁十八局项目部",
+      {
+        route: "action",
+        matchedSkillNames: ["skill.layer.control"],
+        requestedToolNames: ["focusConstructionDept"],
+        toolInput: {},
+        confidence: 0.95,
+        reason: "model selected focusConstructionDept",
+      },
+      [layerSkill],
+      layerTools,
+    );
+    expect(focusRoute.requestedToolNames).toEqual(["focusConstructionDept"]);
+    expect(focusRoute.toolInput).toEqual({ name: "中铁十八局项目部" });
+  });
+
+  it("never overwrites startTunnelSegmentRoam or setLudingEnvironmentPanel with sibling open/enter tools", () => {
+    const roamSkill = {
+      name: "skill.tunnel.roam",
+      description: "二郎山隧洞全线漫游",
+      allowedTools: ["enterMainTunnelRoam", "startTunnelSegmentRoam"],
+      responseStrategy: "tool_answer" as const,
+    };
+    const roamTools = [
+      {
+        name: "enterMainTunnelRoam",
+        version: "1.0.0",
+        description: "打开隧洞全线三维漫游",
+        inputSchema: {
+          type: "object" as const,
+          properties: { fromLudingsIntake: { type: "boolean" } },
+        },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+      {
+        name: "startTunnelSegmentRoam",
+        version: "1.0.0",
+        description: "播放分段漫游",
+        inputSchema: {
+          type: "object" as const,
+          properties: { segment: { type: "integer", enum: [1, 2, 3] } },
+          required: ["segment"],
+        },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+    ];
+    const enrichedRoam = enrichSkillToolRoute(
+      "播放隧洞第一段漫游",
+      {
+        route: "action",
+        matchedSkillNames: ["skill.tunnel.roam"],
+        requestedToolNames: ["startTunnelSegmentRoam"],
+        toolInput: { segment: 1 },
+        confidence: 0.95,
+        reason: "segment roam",
+      },
+      [roamSkill],
+      roamTools,
+    );
+    expect(enrichedRoam.requestedToolNames).toEqual(["startTunnelSegmentRoam"]);
+    expect(enrichedRoam.toolInput).toEqual({ segment: 1 });
+
+    const ludingSkill = {
+      name: "skill.luding.preview",
+      description: "泸定取水口三维实景",
+      allowedTools: ["openLudingPreview", "setLudingEnvironmentPanel"],
+      responseStrategy: "tool_answer" as const,
+    };
+    const ludingTools = [
+      {
+        name: "openLudingPreview",
+        version: "1.0.0",
+        description: "打开泸定取水口三维实景",
+        inputSchema: { type: "object" as const, properties: {} },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+      {
+        name: "setLudingEnvironmentPanel",
+        version: "1.0.0",
+        description: "打开或关闭环境设置侧边栏",
+        inputSchema: {
+          type: "object" as const,
+          properties: { open: { type: "boolean" } },
+          required: ["open"],
+        },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+    ];
+    const enrichedLuding = enrichSkillToolRoute(
+      "打开泸定环境设置",
+      {
+        route: "action",
+        matchedSkillNames: ["skill.luding.preview"],
+        requestedToolNames: ["setLudingEnvironmentPanel"],
+        toolInput: { open: true },
+        confidence: 0.95,
+        reason: "luding env panel",
+      },
+      [ludingSkill],
+      ludingTools,
+    );
+    expect(enrichedLuding.requestedToolNames).toEqual([
+      "setLudingEnvironmentPanel",
+    ]);
+    expect(enrichedLuding.toolInput).toEqual({ open: true });
+  });
+
+  it("never injects free-form text into enum-constrained string properties", () => {
+    const overviewSkill = {
+      name: "skill.project.overview",
+      description: "工程总览",
+      allowedTools: ["openParticipantCompanyDetail"],
+      responseStrategy: "tool_answer" as const,
+    };
+    const overviewTools = [
+      {
+        name: "openParticipantCompanyDetail",
+        version: "1.0.0",
+        description: "打开参建单位详情弹窗",
+        inputSchema: {
+          type: "object" as const,
+          properties: {
+            category: {
+              type: "string",
+              enum: ["total", "设计单位", "监理单位", "施工单位", "其他单位"],
+            },
+          },
+          additionalProperties: false,
+        },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+    ];
+
+    const enriched = enrichSkillToolRoute(
+      "查看参建单位详情",
+      {
+        route: "action",
+        matchedSkillNames: ["skill.project.overview"],
+        requestedToolNames: ["openParticipantCompanyDetail"],
+        toolInput: {},
+        confidence: 1,
+        reason:
+          "Exact consumer tool example matched openParticipantCompanyDetail.",
+      },
+      [overviewSkill],
+      overviewTools,
+    );
+
+    expect(enriched.requestedToolNames).toEqual([
+      "openParticipantCompanyDetail",
+    ]);
+    expect(enriched.toolInput).toEqual({});
+  });
+
+  it("preserves targeted read tools and deterministic exact tool examples", () => {
+    const bimSkill = {
+      name: "skill.bim",
+      description: "水工建筑物",
+      allowedTools: ["getHydraulicStructureInfo", "openBimBuilding"],
+      responseStrategy: "tool_answer" as const,
+    };
+    const bimTools = [
+      {
+        name: "getHydraulicStructureInfo",
+        version: "1.0.0",
+        description: "查询水工建筑物关键参数",
+        inputSchema: {
+          type: "object" as const,
+          properties: { target: { type: "string" } },
+          required: ["target"],
+        },
+        sideEffect: "none" as const,
+        replayPolicy: "safe" as const,
+        riskLevel: "low" as const,
+      },
+      {
+        name: "openBimBuilding",
+        version: "1.0.0",
+        description: "打开指定水工建筑物三维视图",
+        inputSchema: {
+          type: "object" as const,
+          properties: { target: { type: "string" } },
+          required: ["target"],
+        },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+    ];
+
+    const targetedRead = enrichSkillToolRoute(
+      "查看青龙岗分水枢纽关键参数",
+      {
+        route: "action",
+        matchedSkillNames: ["skill.bim"],
+        requestedToolNames: ["getHydraulicStructureInfo"],
+        toolInput: { target: "青龙岗分水枢纽" },
+        confidence: 0.94,
+        reason: "targeted parameter read",
+      },
+      [bimSkill],
+      bimTools,
+    );
+    expect(targetedRead.requestedToolNames).toEqual([
+      "getHydraulicStructureInfo",
+    ]);
+    expect(targetedRead.toolInput).toEqual({ target: "青龙岗分水枢纽" });
+
+    const monitoringSkill = {
+      name: "skill.monitoring",
+      description: "视频监控",
+      allowedTools: ["openVideoMonitoring", "playVideoFullscreen"],
+      responseStrategy: "tool_answer" as const,
+    };
+    const monitoringTools = [
+      {
+        name: "openVideoMonitoring",
+        version: "1.0.0",
+        description: "仅打开视频监控列表，不播放具体通道",
+        inputSchema: { type: "object" as const, properties: {} },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+      {
+        name: "playVideoFullscreen",
+        version: "1.0.0",
+        description: "按通道 ID 或名称播放监控",
+        inputSchema: {
+          type: "object" as const,
+          properties: {
+            videoChannelId: { type: "string" },
+            name: { type: "string" },
+          },
+        },
+        sideEffect: "ui" as const,
+        replayPolicy: "never" as const,
+        riskLevel: "low" as const,
+      },
+    ];
+
+    const exactCatalogOpener = enrichSkillToolRoute(
+      "打开视频监控",
+      {
+        route: "action",
+        matchedSkillNames: ["skill.monitoring"],
+        requestedToolNames: ["openVideoMonitoring"],
+        toolInput: {},
+        confidence: 1,
+        reason: "Exact consumer tool example matched openVideoMonitoring.",
+      },
+      [monitoringSkill],
+      monitoringTools,
+    );
+    expect(exactCatalogOpener.requestedToolNames).toEqual([
+      "openVideoMonitoring",
+    ]);
+
+    const namedTarget = enrichSkillToolRoute(
+      "查看二郎山隧洞项目隧洞洞口",
+      {
+        route: "action",
+        matchedSkillNames: ["skill.monitoring"],
+        requestedToolNames: ["playVideoFullscreen"],
+        toolInput: { videoChannelId: "tunnel_entrance" },
+        confidence: 1,
+        reason:
+          "Deterministic named target matched tunnel_entrance → playVideoFullscreen.",
+      },
+      [monitoringSkill],
+      monitoringTools,
+    );
+    expect(namedTarget.toolInput).toEqual({
+      videoChannelId: "tunnel_entrance",
+    });
+  });
 });
