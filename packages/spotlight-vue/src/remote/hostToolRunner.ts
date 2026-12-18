@@ -9,15 +9,23 @@ import {
   getSpotlightConfig,
   resolveConfiguredStaticTools,
 } from "../plugin.js";
-import { collectAllActiveTools } from "../runtime/dynamicScope.js";
+import {
+  collectAllActiveTools,
+  resolveCurrentSpotlightScope,
+  type SpotlightScope,
+} from "../runtime/dynamicScope.js";
 import type { HandlerApi } from "../store/pipeline/types.js";
 import type { ToolResult } from "../types/toolResult.js";
 
 export type RemoteToolCall = RemoteHostToolCall;
 
-export async function ensureHostToolsManifest(signal?: AbortSignal) {
+export async function ensureHostToolsManifest(
+  signal?: AbortSignal,
+  explicitScope?: SpotlightScope,
+) {
   void signal;
-  const config = getSpotlightConfig();
+  const scope = resolveCurrentSpotlightScope(explicitScope);
+  const config = getSpotlightConfig(scope);
   const env = (
     import.meta as ImportMeta & { env?: Record<string, string | undefined> }
   ).env;
@@ -25,7 +33,10 @@ export async function ensureHostToolsManifest(signal?: AbortSignal) {
     config.frontendBuildId?.trim() ||
     env?.VITE_BUILD_SHA?.trim() ||
     "development";
-  const tools = collectAllActiveTools(resolveConfiguredStaticTools(config));
+  const tools = collectAllActiveTools(
+    resolveConfiguredStaticTools(config),
+    scope,
+  );
   const manifest = await createClientToolManifest({
     projectId: config.projectId,
     frontendBuildId,
@@ -42,9 +53,10 @@ export async function executeRemoteHostTool(
     hostEffect?: HostToolEffect;
     onProgress?: (summary: string) => void;
     signal?: AbortSignal;
+    scope?: SpotlightScope;
   },
 ): Promise<ToolResult<unknown>> {
-  const registry = getSpotlightClientTools();
+  const registry = getSpotlightClientTools(options.scope);
 
   if (!registry.has(call.name)) {
     return {

@@ -83,6 +83,10 @@ export interface SpotlightDshRuntimeOptions {
   personaPrefix?: string;
   /** Maximum parallel-safe read-only tool calls per step. Defaults to 4. */
   maxParallelToolCalls?: number;
+  /** Idle TTL (ms) before an inactive DSH session handle is flushed and evicted from RAM. Defaults to 30 minutes. */
+  sessionIdleTtlMs?: number;
+  /** Maximum concurrent live DSH session handles kept in RAM (LRU eviction for idle handles). Defaults to 128. */
+  maxLiveSessions?: number;
 }
 
 export interface ManagedSessionEntry<TMeta> {
@@ -91,7 +95,12 @@ export interface ManagedSessionEntry<TMeta> {
   meta: TMeta;
   lastUsedAt: number;
   persisted: boolean;
+  wasResumed: boolean;
+  activeTurns: number;
 }
+
+const DEFAULT_SESSION_IDLE_TTL_MS = 30 * 60_000;
+const DEFAULT_MAX_LIVE_SESSIONS = 128;
 
 export class SpotlightDshRuntime<TMeta = unknown> {
   private readonly liveSessions = new Map<string, ManagedSessionEntry<TMeta>>();
@@ -100,13 +109,27 @@ export class SpotlightDshRuntime<TMeta = unknown> {
     Promise<ManagedSessionEntry<TMeta>>
   >();
   private readonly knownPersistedSessions = new Set<string>();
+  private sweepTimer: NodeJS.Timeout | null = null;
   private disposed = false;
 
   private constructor(
     public readonly ctx: Context,
     public readonly defaultModel: string,
     public readonly hasPersistence: boolean,
-  ) {}
+    public readonly sessionIdleTtlMs: number,
+    public readonly maxLiveSessions: number,
+  ) {
+    if (sessionIdleTtlMs > 0 && Number.isFinite(sessionIdleTtlMs)) {
+      const intervalMs = Math.min(
+        60_000,
+        Math.max(200, Math.floor(sessionIdleTtlMs / 2)),
+      );
+      this.sweepTimer = setInterval(() => {
+        void this.evictIdleSessions().catch(() => {});
+      }, intervalMs);
+      this.sweepTimer.unref();
+    }
+  }
 
   static async create<TMeta = unknown>(
     options: SpotlightDshRuntimeOptions,
@@ -176,7 +199,70 @@ export class SpotlightDshRuntime<TMeta = unknown> {
         : {}),
     });
 
-    return new SpotlightDshRuntime<TMeta>(ctx, defaultModel, hasPersistence);
+    return new SpotlightDshRuntime<TMeta>(
+      ctx,
+      defaultModel,
+      hasPersistence,
+      options.sessionIdleTtlMs ?? DEFAULT_SESSION_IDLE_TTL_MS,
+      Math.max(1, options.maxLiveSessions ?? DEFAULT_MAX_LIVE_SESSIONS),
+    );
+  }
+
+  /** Number of currently cached live DSH session handles in memory. */
+  liveSessionCount(): number {
+    return this.liveSessions.size;
+  }
+
+  beginTurn(sessionKey: string): void {
+    const entry = this.liveSessions.get(sessionKey);
+    if (!entry) return;
+    entry.activeTurns += 1;
+    entry.lastUsedAt = Date.now();
+  }
+
+  endTurn(sessionKey: string): void {
+    const entry = this.liveSessions.get(sessionKey);
+    if (!entry) return;
+    entry.activeTurns = Math.max(0, entry.activeTurns - 1);
+    entry.lastUsedAt = Date.now();
+  }
+
+  /**
+   * Flush and release idle live sessions exceeding `sessionIdleTtlMs` or `maxLiveSessions`.
+   * Sessions with `activeTurns > 0` are never evicted mid-turn.
+   */
+  async evictIdleSessions(now = Date.now()): Promise<number> {
+    if (this.disposed || this.liveSessions.size === 0) return 0;
+    const toEvict: string[] = [];
+
+    if (this.sessionIdleTtlMs > 0) {
+      for (const [key, entry] of this.liveSessions.entries()) {
+        if (entry.activeTurns > 0) continue;
+        if (now - entry.lastUsedAt >= this.sessionIdleTtlMs) {
+          toEvict.push(key);
+        }
+      }
+    }
+
+    for (const key of toEvict) {
+      await this.releaseSession(key);
+    }
+
+    if (this.liveSessions.size > this.maxLiveSessions) {
+      const idleSorted = [...this.liveSessions.entries()]
+        .filter(([, entry]) => entry.activeTurns === 0)
+        .sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+      while (
+        this.liveSessions.size > this.maxLiveSessions &&
+        idleSorted.length > 0
+      ) {
+        const [oldestKey] = idleSorted.shift()!;
+        toEvict.push(oldestKey);
+        await this.releaseSession(oldestKey);
+      }
+    }
+
+    return toEvict.length;
   }
 
   /** Return names of globally mounted tools (for security audits: never bash/fs/terminal). */
@@ -215,12 +301,15 @@ export class SpotlightDshRuntime<TMeta = unknown> {
     const pending = this.inflightAcquires.get(sessionKey);
     if (pending) return pending;
 
+    if (this.liveSessions.size >= this.maxLiveSessions) {
+      await this.evictIdleSessions();
+    }
+
     const promise = (async () => {
       const dshSessionId = brandString<SessionId>(
         sanitizeDshSessionId(sessionKey),
       );
-      const canTryResume =
-        this.hasPersistence && this.knownPersistedSessions.has(dshSessionId);
+      const canTryResume = this.hasPersistence;
       const prepared = buildMetaAndSetup({
         sessionId: dshSessionId,
         isResume: canTryResume,
@@ -248,6 +337,7 @@ export class SpotlightDshRuntime<TMeta = unknown> {
       };
 
       let handle: AgentHandle;
+      let wasResumed = false;
       if (this.hasPersistence) {
         try {
           handle = await this.ctx.agents.resume({
@@ -258,6 +348,7 @@ export class SpotlightDshRuntime<TMeta = unknown> {
             },
             setup: composeSetup,
           });
+          wasResumed = true;
         } catch {
           handle = await this.ctx.agents.create({
             sessionId: dshSessionId,
@@ -286,8 +377,13 @@ export class SpotlightDshRuntime<TMeta = unknown> {
         meta: prepared.meta,
         lastUsedAt: Date.now(),
         persisted: this.hasPersistence,
+        wasResumed,
+        activeTurns: 0,
       };
       this.liveSessions.set(sessionKey, entry);
+      if (this.liveSessions.size > this.maxLiveSessions) {
+        void this.evictIdleSessions().catch(() => {});
+      }
       return entry;
     })();
 
@@ -368,6 +464,10 @@ export class SpotlightDshRuntime<TMeta = unknown> {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
     const entries = [...this.liveSessions.values()];
     this.liveSessions.clear();
     for (const entry of entries) {

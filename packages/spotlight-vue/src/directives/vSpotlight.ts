@@ -1,6 +1,11 @@
 import type { Directive, DirectiveBinding } from "vue";
 import { defineTool } from "@inupedia/spotlight-client";
-import { registerDynamicTools } from "../runtime/dynamicScope.js";
+import {
+  getSpotlightScopeForApp,
+  registerDynamicTools,
+  resolveCurrentSpotlightScope,
+  type SpotlightScope,
+} from "../runtime/dynamicScope.js";
 
 export type VSpotlightBindingValue =
   | string
@@ -24,6 +29,17 @@ function slugifyToolName(raw: string): string {
   if (ascii.length >= 3) return `ui_${ascii.slice(0, 48)}`;
   autoDirectiveSeq += 1;
   return `ui_element_${autoDirectiveSeq}`;
+}
+
+function resolveDirectiveScope(
+  binding: DirectiveBinding<VSpotlightBindingValue>,
+): SpotlightScope {
+  const app = (
+    binding.instance as unknown as {
+      $?: { appContext?: { app?: unknown } };
+    } | null
+  )?.$?.appContext?.app;
+  return getSpotlightScopeForApp(app) ?? resolveCurrentSpotlightScope();
 }
 
 function mountElementTool(
@@ -63,7 +79,8 @@ function mountElementTool(
     },
   });
 
-  el[ELEMENT_DISPOSER] = registerDynamicTools([tool]);
+  const scope = resolveDirectiveScope(binding);
+  el[ELEMENT_DISPOSER] = registerDynamicTools([tool], scope);
 }
 
 /**

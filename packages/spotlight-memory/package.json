@@ -1,6 +1,6 @@
 {
   "name": "@inupedia/spotlight-memory",
-  "version": "1.0.0-rc.1",
+  "version": "1.0.0",
   "description": "Optional exact and semantic answer-cache primitives for Inupedia Spotlight",
   "type": "module",
   "license": "MIT",

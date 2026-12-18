@@ -1,190 +1,65 @@
-# Spotlight Integrate
+# Spotlight Integrate (1.0 DSH + L0–L3 Zero-Invasion)
 
-Upgrade an existing frontend into an **Agent-ready Spotlight app**. A coding agent reads this skill pack, discovers real host capabilities, wraps them as Client Tools + Resource Providers + Agent Skills, then wires the 0.8.x initialize / thread / turn / SSE / host-result lifecycle with measurable acceptance. Vue 3 has a shipped visual adapter; other JS/TS hosts can still complete Core Agentization.
+Upgrade an existing frontend into an **Agent-ready Spotlight 1.0 application** with **zero business file modifications by default**.
 
-Core rule: **host business code is the only source of truth. Spotlight is the agentization adapter, not a second business system and not a DOM click bot.**
+Core rule: **Host business code remains the single source of truth. Spotlight 1.0 connects user natural language to real Router / Store / Service / GIS capabilities via build-inferred bindings, safe UI adapters, and the headless DSH Server runtime.**
 
-Start with [architecture.md](architecture.md) for the full architecture.
+Start with [architecture.md](architecture.md) and [standard.md](standard.md).
 
-## What it actually does
+## Progressive L0–L3 Integration Model
 
-```text
-Existing Vue app
-Store / Service / Router / page engine
-        ↓
-spotlight-integrate (coding agent, development time)
-        ↓
-Client Tools + Resource Providers + Skills + uiContext + Project Pack
-        ↓
-Spotlight Server + LLM (runtime agent)
-        ↓
-User natural language invokes existing host capabilities
-```
+| Level   | What you wire                                                                | Business files edited | What works immediately                                                                 |
+| ------- | ---------------------------------------------------------------------------- | --------------------- | -------------------------------------------------------------------------------------- |
+| **L0**  | `app.use(createSpotlight({ serverUrl, projectId, router }))`                 | **0** (`main.ts` only)| Floating Spotlight command shell, knowledge Q&A, dynamic post-login route navigation   |
+| **L1**  | `adapters: [elementPlusAdapter()]`                                           | **0**                 | Inspect `<el-table>` / dialogs, switch `<el-tabs>`, fill filter inputs; danger/submit buttons blocked |
+| **L2**  | Root `spotlight.config.ts` (`defineSpotlightBindings`) + Resource Providers  | **0**                 | Cross-file TS schema-inferred Store/API queries & actions, dynamic entity search/focus |
+| **GATED** | Explicit `confirm: true` on approved write bindings                        | **0**                 | Built-in interactive approval card + fail-closed client/server digest verification     |
+| **L3**  | `useSpotlightReady()` + domain GIS/BIM/3D scene bindings                     | Minimal (1 hook)      | Async Cesium/Three.js/BIM layer readiness barrier + post-render `uiContext` feedback   |
 
-So “this skill is enough” means: **a coding agent can follow this directory and finish the adapter**. Runtime still needs the Spotlight SDK, Spotlight Server, and the target LLM.
+## Built-in CLI Scanner & 11-Metric Cost Report
 
-## Two ways to use it
-
-### A. Install as an Agent Skill
-
-Copy the whole directory:
-
-```text
-~/.cursor/skills/spotlight-integrate/
-<app>/.cursor/skills/spotlight-integrate/
-<app>/.codex/skills/spotlight-integrate/
-<app>/.claude/skills/spotlight-integrate/
-```
-
-Then, in the host repository:
-
-```text
-Use spotlight-integrate. Agentize this app with Spotlight. Follow architecture.md and standard.md.
-```
-
-### B. Paste into any LLM
+Before writing a single line of integration code, scan the host repository:
 
 ```bash
-./prompt.sh
-./prompt.sh --copy
-./prompt.sh -o /tmp/spotlight-integrate.prompt.md
-./prompt.sh --check
+npx spotlight scan
+npx spotlight report --out .spotlight-integrate/INTEGRATION_REPORT.md
 ```
 
-`prompt.sh` expands the full pack in a fixed order and fails if a file is missing.
+- `spotlight scan` statically discovers L0 Vue Router routes (including `import.meta.glob`), L1 Element Plus views, L2 read/query store & service candidates, GATED mutating candidates & danger buttons, and L3 GIS/3D modules.
+- `spotlight report` outputs the 11-point **Integration Cost & Capability Audit Scorecard** (modified business files count, config LOC, manual wrappers, manual skills, manifest tier breakdown, unconfirmed mutate audit, L0–L3 coverage, and gzipped Spotlight bundle size).
 
-## Agentization pipeline
-
-| Stage | Purpose                                         | Main output                                |
-| ----- | ----------------------------------------------- | ------------------------------------------ |
-| 0     | Compatibility precheck + frontend capability map | `COMPATIBILITY.md`, `FRONTEND_OVERVIEW.md` |
-| 1     | Extract candidate capabilities from Router/Store/Service/UI | `candidates/*`                   |
-| 1.5   | Verify and classify                             | `DIRECT / REFACTOR / GATED / REJECT`       |
-| 2     | Generate thin Tool / Resource adapters          | `src/spotlight/tools.ts`, `resources.ts`   |
-| 3     | Generate Skills by business domain              | `.inupedia/skills/**/SKILL.md`             |
-| 4     | Gold prompts + pressure-test design             | `gold-questions.md` / benchmark            |
-| 5     | Wire Core / optional UI / Server Project Pack   | config / env / project pack                |
-| 6     | Emit an acceptable result                       | `INTEGRATION_REPORT.md`                    |
-
-## Four capability classes
-
-- `DIRECT`: already a stable export, speakable, and safe to expose → wrap as a Tool.
-- `REFACTOR`: real capability exists, but logic is trapped in a component → extract with behavior-preserving refactors when allowed.
-- `GATED`: delete, pay, submit-order, transfer, wipe, and similar high-risk actions → do not auto-expose.
-- `REJECT`: invented capabilities, render-internal functions, arbitrary method/DOM/script executors → never expose.
-
-Capabilities that do not become Tools still have an explicit reason; they are not silent coverage gaps.
-
-## Compatibility
-
-Compatibility has two axes: Core Agentization and UI Adapter. Any browser host that can bundle JS/TS can register Tools with explicit `defineTool`; Vite only adds automatic inference. Vue 3 with compatible peers can install the visual shell. React / other frameworks are `ADAPTER_REQUIRED`, which is not Core Agentization failure. Mark `BUILD_MIGRATION_REQUIRED` only when the host cannot execute the Core Client.
-
-Spotlight npm package versions must be verified from the **registry**. Do not assume GitHub `main` matches the published npm version.
-
-## Generated host layout
+## Minimal 1.0 Host Layout
 
 ```text
 <app>/
-├── src/spotlight/
-│   ├── config.ts
-│   ├── tools.ts
-│   └── resources.ts             # only for large / dynamic entity catalogs
-├── .inupedia/skills/
-│   ├── skill.knowledge/SKILL.md
-│   └── skill.<domain>/SKILL.md
-├── spotlight-project/
-│   ├── spotlight.project.yml
-│   ├── system-prompt.md
-│   ├── ui-prompts.json
-│   └── .env.example
+├── vite.config.ts               # spotlightVitePlugin({ projectId, frontendBuildId })
+├── spotlight.config.ts          # defineSpotlightBindings({ ... }) — 0 edits to stores/services!
+├── src/
+│   └── main.ts                  # app.use(createSpotlight({ projectId, serverUrl, router, adapters }))
+├── spotlight-project/           # Server project pack (spotlight.project.yml, system-prompt.md)
 └── .spotlight-integrate/
     ├── COMPATIBILITY.md
     ├── FRONTEND_OVERVIEW.md
     ├── verified.md
-    ├── leftovers.md
     ├── gold-questions.md
-    ├── benchmark-results.md       # only after a live benchmark
     └── INTEGRATION_REPORT.md
 ```
 
-If the host already has Spotlight paths, **extend them in place. Do not relocate files just to match the template.**
+Note: `.inupedia/skills/` is **optional** in Spotlight 1.0 (0 files required for standard CRUD, dashboard, and GIS apps).
 
-## Why not DOM automation
+## Two ways to use this Skill Pack
 
-Spotlight prefers:
+### A. Install as an Agent Skill
 
-```text
-natural language → Skill → Client Tool → existing Store / Service / Router
-```
-
-not:
+Copy `skills/spotlight-integrate/` to `~/.cursor/skills/spotlight-integrate/`, `<app>/.codex/skills/spotlight-integrate/`, or `<app>/.claude/skills/spotlight-integrate/`, then run:
 
 ```text
-natural language → CSS selector → simulated mouse click
+Use spotlight-integrate. Agentize this app with Spotlight 1.0 following architecture.md and standard.md.
 ```
 
-The first path reuses existing business constraints, types, state, and tests. Classify component-local logic as `REFACTOR` only when there is no stable business entry point.
-
-## Router boundary
-
-The generic Spotlight Server **must not hard-code product semantics**. Business Skill ids, product names, BIM names, monitoring tool names, and similar vocabulary stay in the host Skill / Tool / Resource Provider / uiContext. Large dynamic catalogs such as cameras, assets, and tickets are searched, status-checked, and resolved to stable ids at runtime by a Resource Provider. Do not dump them into the Server Project Pack or the LLM prompt.
-
-The Server only handles generic semantics: read/list, named open/view, mutation, clarify, and similar families.
-
-## Testing is not one thing
-
-Static checks prove wiring consistency, not LLM accuracy. The final report must report separately:
-
-- Route Accuracy
-- Skill Accuracy
-- Tool Accuracy
-- Argument Accuracy
-- E2E Success Rate
-- Clarification Accuracy
-- Unsafe Execution Rate
-
-If a real Spotlight Server + target model did not run, write: `LIVE BENCHMARK: NOT RUN`.
-
-Production-grade routing should use **100+ Gold Prompts**. A simple integration starts with an 8–20 prompt smoke set. See [testing.md](testing.md).
-
-## Environment and boot
-
-Frontend:
-
-```env
-VITE_SPOTLIGHT_PROJECT_ID=<projectId>
-VITE_SPOTLIGHT_SERVER_URL=/spotlight-api
-VITE_SPOTLIGHT_API_KEY=local-dev-key
-```
-
-Do not put Server provider keys in `VITE_*`.
-
-Standard boot:
+### B. Flatten into one LLM prompt
 
 ```bash
-cd spotlight-project && docker compose up -d
-curl -sfS http://127.0.0.1:8787/health
-# then start the host app and run gold prompts
+bash skills/spotlight-integrate/prompt.sh --copy
+bash skills/spotlight-integrate/prompt.sh --check
 ```
-
-Before release, also verify `/v1/initialize`, thread/turn, SSE, host Tool acknowledgements, and UI state changes. Repeat representative prompts at least 3 times on both dev and prod. A Server-only release rebuilds the Server service, leaves database volumes untouched, and rolls back to the previous image on health failure.
-
-Full contract: [standard.md](standard.md). Skill entry: [SKILL.md](SKILL.md). Testing: [testing.md](testing.md).
-
-## This directory
-
-```text
-spotlight-integrate/
-├── README.md
-├── SKILL.md
-├── architecture.md
-├── standard.md
-├── testing.md
-├── prompt.sh
-├── templates.md
-├── examples.md
-├── methodology/              # stage 0 -> 6
-└── extractors/
-```
-
-Manual integration can still follow `docs/client-tools.md` and `docs/server-deployment.md`. This skill standardizes, automates, and makes measurable the method of distilling that adapter from an existing frontend.

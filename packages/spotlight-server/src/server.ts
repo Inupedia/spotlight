@@ -37,6 +37,7 @@ import {
   assertRegisterableClientTools,
   UnsupportedToolTierError,
 } from "./safety.js";
+import { UntrustedDynamicToolError } from "./trustedTools.js";
 import {
   SpotlightAudioError,
   synthesizeSpotlightSpeech,
@@ -963,13 +964,38 @@ export async function buildServer(options: BuildServerOptions) {
         throw error;
       }
       const { input, ...rest } = resolvedBody;
-      const run = options.runManager.createRun({
-        ...rest,
-        projectId: options.projectId,
-        sessionId: request.params.threadId,
-        userQuestion: input,
-        auth,
-      });
+      let run: { id: string };
+      try {
+        run = options.runManager.createRun({
+          ...rest,
+          projectId: options.projectId,
+          sessionId: request.params.threadId,
+          userQuestion: input,
+          auth,
+        });
+      } catch (error) {
+        if (error instanceof UntrustedDynamicToolError) {
+          return reply.status(403).send({
+            error: {
+              code: error.code,
+              message: error.message,
+              retryable: false,
+              details: { tools: error.tools },
+            },
+          });
+        }
+        if (error instanceof UnsupportedToolTierError) {
+          return reply.status(400).send({
+            error: {
+              code: "TOOL_TIER_UNSUPPORTED",
+              message: error.message,
+              retryable: false,
+              details: { tools: error.tools },
+            },
+          });
+        }
+        throw error;
+      }
       const state = options.runManager.getRun(run.id)!;
       const turn: SpotlightTurn = {
         id: run.id,
@@ -1065,6 +1091,27 @@ export async function buildServer(options: BuildServerOptions) {
     "/v1/turns/:turnId/tool-results",
     async (request, reply) => {
       try {
+        if (
+          typeof options.runManager.completeHostActionDetailed === "function"
+        ) {
+          const outcome = options.runManager.completeHostActionDetailed(
+            request.params.turnId,
+            request.body,
+          );
+          if (outcome.ok) return { ok: true };
+          if (outcome.code === "TOOL_APPROVAL_REQUIRED") {
+            return reply.status(403).send({
+              error: {
+                code: "TOOL_APPROVAL_REQUIRED",
+                message:
+                  "Tool requires explicit server approval before results are accepted",
+              },
+            });
+          }
+          return reply
+            .status(404)
+            .send({ error: { code: "CLIENT_TOOL_CALL_NOT_FOUND" } });
+        }
         return options.runManager.completeHostAction(
           request.params.turnId,
           request.body,
@@ -1074,6 +1121,16 @@ export async function buildServer(options: BuildServerOptions) {
               .status(404)
               .send({ error: { code: "CLIENT_TOOL_CALL_NOT_FOUND" } });
       } catch (error) {
+        if (error instanceof UntrustedDynamicToolError) {
+          return reply.status(403).send({
+            error: {
+              code: error.code,
+              message: error.message,
+              retryable: false,
+              details: { tools: error.tools },
+            },
+          });
+        }
         if (error instanceof UnsupportedToolTierError) {
           return reply.status(400).send({
             error: {
@@ -1240,13 +1297,48 @@ export async function buildServer(options: BuildServerOptions) {
   app.post<{ Params: { runId: string }; Body: HostToolResultRequest }>(
     "/v1/runs/:runId/host-results",
     async (request, reply) => {
-      const ok = options.runManager.completeHostAction(
-        request.params.runId,
-        request.body,
-      );
-      return ok
-        ? { ok: true }
-        : reply.status(404).send({ error: { code: "HOST_ACTION_NOT_FOUND" } });
+      try {
+        if (
+          typeof options.runManager.completeHostActionDetailed === "function"
+        ) {
+          const outcome = options.runManager.completeHostActionDetailed(
+            request.params.runId,
+            request.body,
+          );
+          if (outcome.ok) return { ok: true };
+          if (outcome.code === "TOOL_APPROVAL_REQUIRED") {
+            return reply.status(403).send({
+              error: {
+                code: "TOOL_APPROVAL_REQUIRED",
+                message:
+                  "Tool requires explicit server approval before results are accepted",
+              },
+            });
+          }
+          return reply
+            .status(404)
+            .send({ error: { code: "HOST_ACTION_NOT_FOUND" } });
+        }
+        const ok = options.runManager.completeHostAction(
+          request.params.runId,
+          request.body,
+        );
+        return ok
+          ? { ok: true }
+          : reply.status(404).send({ error: { code: "HOST_ACTION_NOT_FOUND" } });
+      } catch (error) {
+        if (error instanceof UntrustedDynamicToolError) {
+          return reply.status(403).send({
+            error: {
+              code: error.code,
+              message: error.message,
+              retryable: false,
+              details: { tools: error.tools },
+            },
+          });
+        }
+        throw error;
+      }
     },
   );
   app.delete<{ Params: { runId: string } }>(

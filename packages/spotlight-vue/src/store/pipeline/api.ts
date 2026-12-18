@@ -1,6 +1,5 @@
 import type { ToolResult } from "../../types/toolResult.js";
 import { getSpotlightConfig } from "../../plugin.js";
-import { postSpotlightJson } from "../../remote/serverJson.js";
 import type {
   AgentStep,
   AgentStepAttachment,
@@ -96,30 +95,11 @@ function localFallbackSummary(params: StreamToolSummaryParams): string {
 
 async function streamToolSummary(
   params: StreamToolSummaryParams,
-  getSignal: () => AbortSignal | undefined,
+  _getSignal: () => AbortSignal | undefined,
   getSteps: () => AgentStep[],
 ): Promise<string> {
   const { stepId } = params;
-  let text: string;
-
-  try {
-    const data = await postSpotlightJson<{ text?: unknown }>(
-      "/v1/tool-summary",
-      {
-        intentLabel: params.intentLabel,
-        subLabel: params.subLabel,
-        kind: params.kind,
-      },
-      getSignal(),
-    );
-    text =
-      typeof data.text === "string" && data.text.trim()
-        ? data.text.trim()
-        : localFallbackSummary(params);
-  } catch {
-    text = localFallbackSummary(params);
-  }
-
+  const text = localFallbackSummary(params);
   for (let i = 0; i < text.length; i += 12) {
     appendStepContent(getSteps(), stepId, text.slice(i, i + 12));
     await paintYield();

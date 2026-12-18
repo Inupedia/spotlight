@@ -1,6 +1,7 @@
 export * from "@inupedia/spotlight-vue";
 export {
   spotlightExpose,
+  defineSpotlightBindings,
   defineTool,
   defineClientTool,
   defineResourceProvider,

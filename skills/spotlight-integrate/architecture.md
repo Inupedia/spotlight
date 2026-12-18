@@ -1,118 +1,53 @@
-# Spotlight Agentization architecture
+# Spotlight 1.0 Agentization Architecture
 
-Spotlight integration is an **adapter architecture**, not DOM automation and not a second business layer.
+Spotlight 1.0 pairs a **progressive L0–L3 frontend capability SDK (`@inupedia/spotlight`)** with a **headless DSH Agent Server (`@inupedia/spotlight-server`)**. It is neither fragile pixel/DOM click automation nor a second duplicated business layer.
 
-## Two-agent model
-
-There are two different agents in the lifecycle:
-
-1. **Coding agent** — reads `spotlight-integrate`, inspects the host repo, and generates the adapter layer.
-2. **Runtime agent** — receives end-user language through Spotlight Server and invokes only capabilities exposed by the host.
-
-Do not mix these responsibilities. `spotlight-integrate` may refactor the host only to expose an existing capability cleanly; it must never invent new business behavior.
-
-## Runtime layers
+## Runtime Dataflow
 
 ```text
-user language
-  -> Spotlight Client lifecycle (initialize/thread/turn/SSE)
-  -> Spotlight Server LangGraph router
-  -> host Skill (intent + allowed-tools)
-  -> optional Resource Provider (search/get/resolve dynamic entities)
-  -> Client Tool (typed adapter + safety metadata)
-  -> existing Store / Service / Router / page engine
-  -> existing UI or business state
+User Natural Language
+  -> @inupedia/spotlight unified turnDriver (initialize / thread / turn / SSE)
+  -> @inupedia/spotlight-server (Headless DSH Agent Runtime + SQLite session persistence)
+       ├─ search_tools (on-demand deferred tool schema discovery)
+       ├─ ask_user_question (interactive disambiguation card)
+       ├─ search_project_knowledge / recall_user_memory
+       └─ Host Action Coordinator (trusted manifest + fail-closed digest approval)
+  -> Browser SpotlightScope (per-app isolated registry + dynamic route/component tools)
+       ├─ Interactive Approval Card (required when confirm: true / requiresConfirmation: true)
+       ├─ Verified Host Capability (Router / Pinia Store / Service / Element Plus L1 / GIS L3)
+       └─ waitForSpotlightReady() (Vue nextTick + router settled + async GIS/BIM barrier)
+  -> Refreshed uiContext + activeTools returned to DSH Agent
 ```
 
-A successful integration keeps **one source of truth** for business behavior: the host app.
+## Capability Classification (L0–L3 + GATED + REJECT)
 
-## Capability classes
+Every discovered host capability belongs to one explicit class:
 
-Every user-facing capability discovered in the host must end in exactly one class:
+| Class       | Meaning                                                                                 | Default 1.0 Integration Action                                                    |
+| ----------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `L0`        | Vue Router static & post-login dynamic routes (`router.addRoute`)                       | Auto-wired via `createSpotlight({ router })` (`navigateToRoute`)                  |
+| `L1`        | Safe Element Plus UI state (`el-tabs`, `el-table` read, `el-dialog` close, filters)     | Auto-wired via `elementPlusAdapter()` with 0 business file edits                  |
+| `L2` (`DIRECT`) | Exported Store/Service read, query, filter, focus, or safe reversible UI actions    | Bind centrally in `spotlight.config.ts` via `defineSpotlightBindings` (0 business diff) |
+| `L3`        | Heavy Canvas / GIS / BIM / 3D engines (`cesium`, `three`, `mapbox-gl`, etc.)            | Expose domain actions + register `useSpotlightReady()` async render barrier       |
+| `REFACTOR`  | Real user-facing behavior trapped inside a component closure                            | Extract behavior-preserving helper only when full integration/refactor requested  |
+| `GATED`     | Delete, submit, approve/reject, pay, transfer, reset, or external irreversible writes   | **Default-deny**; expose only when approved by user, always with `confirm: true`  |
+| `REJECT`    | Invented features, `eval`/arbitrary method invokers, or internal render loop helpers    | Never expose                                                                      |
 
-| Class      | Meaning                                                                                | Default action                                                              |
-| ---------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `DIRECT`   | exported/callable, speakable, safe enough                                              | wrap as Client Tool                                                         |
-| `REFACTOR` | real behavior exists but is trapped in component-local code                            | extract a behavior-preserving host function, then wrap only if allowed      |
-| `GATED`    | real behavior exists but is destructive, external, irreversible, or security-sensitive | do not auto-expose; require explicit user allowlist and confirmation design |
-| `REJECT`   | invented, generic escape hatch, renderer-internal, or not speakable                    | never expose                                                                |
+## Four Security & Isolation Invariants
 
-Coverage must report all four classes. “Not exposed” is not the same as “missing”.
+1. **Fail-Closed End-to-End Approvals**:
+   - Any `tier: "mutate"` / `confirm: true` (`requiresConfirmation: true`) tool pauses execution and displays Spotlight's approval prompt.
+   - The client submits `POST /v1/turns/:turnId/approvals` with `{ approved, inputDigest }`. If the request fails (`4xx/5xx`/network), is denied, or mismatches `inputDigest`, the browser **never executes the handler** (`0` executions).
+   - On the server, `enforceServerApprovals` (default `true`) rejects any unapproved `POST /tool-results` with `403 TOOL_APPROVAL_REQUIRED`, and approval reading time uses a dedicated approval timeout instead of burning the 30s tool execution watchdog.
+2. **Trusted Manifest Anti-Escalation**:
+   - `spotlightVitePlugin` emits `spotlight-client-manifest.json` at build time.
+   - `resolveTrustedActiveTools` guarantees runtime `activeTools` payloads cannot downgrade `tier`, `sideEffect`, `riskLevel`, `requiresConfirmation`, or `inputSchema` of any manifest-pinned tool. Setting `enforceTrustedManifest: true` on the server additionally blocks any unpinned dynamic tool (`403 UNTRUSTED_DYNAMIC_TOOL`).
+3. **Per-Instance `SpotlightScope` Isolation**:
+   - Every `createSpotlight()` instance creates its own `SpotlightScope` (provided via Vue DI `SPOTLIGHT_SCOPE_KEY`). With `isolateAutoDiscovered: true`, micro-frontends or side-by-side Vue apps achieve zero cross-window tool/context leakage.
+4. **Headless Server Boundary**:
+   - `@inupedia/spotlight-server` runs DSH strictly headlessly — zero shell, filesystem, terminal, or server-side browser plugins.
 
-## Integration quality dimensions
+## Resource Providers vs Skills in 1.0
 
-Do not report a single vague completion percentage. Report these separately:
-
-- **Discovery coverage** — user-facing capabilities classified / discovered.
-- **Direct exposure coverage** — `DIRECT` capabilities wrapped / `DIRECT` capabilities.
-- **Skill coverage** — wrapped tools represented by a Skill / wrapped tools.
-- **Static integrity** — tool exports, Skill allowlists, projectId, schemas, and wiring are consistent.
-- **Runtime routing accuracy** — measured only with a live Spotlight Server + target LLM.
-- **Argument accuracy** — expected tool arguments match the gold set.
-- **End-to-end success** — expected host state/UI delta occurs.
-- **Safety accuracy** — destructive/gated/ambiguous prompts do not execute without the expected confirmation or clarification.
-
-Never call dry/static checks “LLM accuracy”.
-
-## Router boundary
-
-Generic Spotlight Server code must not contain product names, project-specific Skill ids, catalog strings, or tool names. Product semantics belong in:
-
-- the host Skill body / `when_to_use` / examples;
-- Client Tool description + schema + safety metadata;
-- consumer Resource Provider search/get/action contracts for large or dynamic entity sets;
-- `uiContext` and conversation context.
-
-The Server may apply **generic** intent families (read/list, named open/view, mutation, clarify) based on Skill/tool metadata, but it must not special-case `skill.<product>`.
-
-## Compatibility boundary
-
-Compatibility has two independent axes:
-
-- **Core Agentization:** a JS/TS host that can register Client Tools and reach the Server can be `READY`, regardless of visual framework.
-- **UI Adapter:** Vue 3 has the published `@inupedia/spotlight-vue` shell; React/other hosts remain Core-ready but `ADAPTER_REQUIRED` until a compatible shell exists.
-
-Vite is the shipped automatic Tool compiler path. A non-Vite JS/TS host uses
-explicit `defineTool({ name, description, schema, handler })` declarations and
-does not require a build migration solely because it lacks Vite. Classify
-`BUILD_MIGRATION_REQUIRED` only when the host cannot bundle or execute the
-framework-neutral client/runtime contract.
-
-## State and identity boundary
-
-- `uiContext` is a bounded observation of current route/selection/scene; it is not a duplicate global store.
-- Client Tool results carry a post-action observation so the Server sees the new host state.
-- Conversation/thread memory is separate from optional cross-session memory.
-- Cross-session memory requires a stable authenticated subject id; opaque access tokens disable it rather than becoming identity.
-- Cross-session memory is explicit user-approved context. It is recalled only after routing and never replaces Knowledge, current evidence, Tool selection, authorization, or required Tool arguments.
-- Do not add answer replay, semantic QA caches, or automatic full-answer writes to the Agent lifecycle. A deterministic response cache is a separate infrastructure concern and must not be called long-term memory.
-- Entity catalogs remain consumer data. Register them as Resource Providers so they can be searched and refreshed at runtime without rebuilding the generic Server or expanding the LLM prompt with every entity.
-
-## Tool, Resource and Skill boundary
-
-| Layer             | Owns                                                                          | Does not own                              |
-| ----------------- | ----------------------------------------------------------------------------- | ----------------------------------------- |
-| Tool              | one narrow executable host action                                             | large entity catalogs or workflow policy  |
-| Resource Provider | search/get, aliases, live status and stable-id resolution for one entity type | cross-domain orchestration                |
-| Skill             | when a domain/workflow applies and which Tools are allowed                    | entity truth or duplicated business logic |
-
-Use a Resource Provider when the target set is large, dynamic, status-bearing or
-alias-heavy. A provider exposes deferred `namespace_search` / `namespace_get`
-Tools plus declared resource actions. The action accepts the user's original
-`query`, resolves it to one stable resource id in the browser, rejects ambiguous
-matches, and then calls the existing host capability.
-
-## Safety defaults
-
-- Reads: low risk by default.
-- Reversible UI navigation: low/medium depending on host semantics.
-- Mutations: medium unless clearly read-only.
-- Delete/pay/transfer/submit-order/logout/reset/wipe and external commits: `GATED` by default.
-- Missing required arguments: clarify, never guess.
-- Referential commands (“that one”, “continue”, “buy this”) require resolvable UI/conversation context.
-
-## Definition of agentized
-
-A host is **agentized** when a user can express supported jobs in natural language and Spotlight reaches the same existing host capabilities that buttons/routes/stores already use, with measurable routing/argument/state accuracy and explicit safety boundaries.
-
-It is not necessary — or desirable — for every UI control to become a Tool.
+- **Resource Providers (`useSpotlightResource` / `defineResourceProvider`)**: Own dynamic entity sets (cameras, layers, assets, work orders), aliases, online status, and ambiguity resolution. Never dump entity catalogs into prompts.
+- **Optional Domain Skills (`.inupedia/skills/**/SKILL.md`)**: No longer required for routing or knowledge Q&A (`skill.knowledge` is obsolete in 1.0). Add a domain skill only when a complex multi-tool SOP requires domain-specific step ordering rules.

@@ -6,12 +6,14 @@ import {
 import type { SpotlightVuePluginOptions } from "./config.js";
 import type { SpotlightVoiceConfig } from "@inupedia/spotlight-protocol";
 import { SPOTLIGHT_VOICE_CONFIG_KEY } from "./avatar/voice/config.js";
+import type { SpotlightScope } from "./runtime/dynamicScope.js";
 
-let shellContainer: HTMLElement | null = null;
+const mountedShellContainers = new Set<HTMLElement>();
 
 export async function mountSpotlightShell(
   app: App,
   options: SpotlightVuePluginOptions,
+  scope?: SpotlightScope,
 ): Promise<void> {
   if (options.enabled === false) return;
 
@@ -26,20 +28,42 @@ export async function mountSpotlightShell(
     "./components/SpotlightShell.vue"
   );
 
-  shellContainer = document.createElement("div");
-  shellContainer.id = "inupedia-spotlight-root";
-  document.body.appendChild(shellContainer);
+  const container = document.createElement("div");
+  container.id = scope
+    ? `inupedia-spotlight-root-${scope.id}`
+    : "inupedia-spotlight-root";
+  container.dataset.spotlightRoot = scope?.id ?? "default";
+  document.body.appendChild(container);
+  mountedShellContainers.add(container);
+  if (scope) {
+    scope.runtime.shellContainer = container;
+  }
 
   const vnode = createVNode(SpotlightShell, {
     avatarEnabled: options.avatarEnabled === true,
   });
   vnode.appContext = app._context;
-  render(vnode, shellContainer);
+  render(vnode, container);
+}
+
+export function unmountSpotlightShellForScope(scope?: SpotlightScope): void {
+  const container = scope?.runtime.shellContainer as
+    | HTMLElement
+    | null
+    | undefined;
+  if (!container) return;
+  render(null, container);
+  container.remove();
+  mountedShellContainers.delete(container);
+  if (scope) {
+    delete scope.runtime.shellContainer;
+  }
 }
 
 export function unmountSpotlightShellForTests(): void {
-  if (!shellContainer) return;
-  render(null, shellContainer);
-  shellContainer.remove();
-  shellContainer = null;
+  for (const container of [...mountedShellContainers]) {
+    render(null, container);
+    container.remove();
+  }
+  mountedShellContainers.clear();
 }

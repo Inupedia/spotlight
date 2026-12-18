@@ -65,10 +65,12 @@ export interface SpotlightInlineActionDefinition<TInput = any, TOutput = any> {
   params?: Record<string, SpotlightParamSpec>;
   /** Full JSON Schema override when needed. */
   schema?: ClientToolSchemaOverride;
-  handler: (
+  handler?: (
     input: TInput,
     ctx?: ClientToolExecutionContext,
   ) => TOutput | Promise<TOutput>;
+  /** Alias for `handler` when binding an existing untouched service/store function centrally. */
+  fn?: (...args: any[]) => TOutput | Promise<TOutput>;
   /** Shorthand for `requiresConfirmation: true, riskLevel: "high"`. */
   confirm?: boolean;
   requiresConfirmation?: boolean;
@@ -118,6 +120,12 @@ export function normalizeActionEntry(
   const schema: ClientToolSchemaOverride = entry.schema ?? {
     input: paramsSpecToJsonSchema(entry.params),
   };
+  const resolvedHandler = entry.handler ?? entry.fn;
+  if (typeof resolvedHandler !== "function") {
+    throw new Error(
+      `Spotlight binding "${name}" must provide a handler or fn function`,
+    );
+  }
   return defineTool({
     name,
     description: entry.description?.trim() || name,
@@ -131,7 +139,10 @@ export function normalizeActionEntry(
     deferLoading: entry.deferLoading,
     ensure: entry.ensure,
     when: entry.when,
-    handler: entry.handler,
+    handler: resolvedHandler as (
+      input: any,
+      ctx?: ClientToolExecutionContext,
+    ) => any,
   });
 }
 
@@ -202,4 +213,18 @@ export function spotlightExpose(
     registerAutoDiscoveredTool(tool);
   }
   return tools;
+}
+
+/**
+ * Centralized zero-business-diff L2 configuration helper (`spotlight.config.ts`).
+ *
+ * Binds imported service functions, store actions, or inline actions from one
+ * centralized file while `@inupedia/spotlight/vite` infers parameter JSON Schemas
+ * from the referenced TypeScript functions at compile time without modifying
+ * `src/views/`, `src/components/`, `src/stores/`, or `src/services/`.
+ */
+export function defineSpotlightBindings(
+  entries: Record<string, SpotlightActionEntry> | readonly ClientTool<any, any>[],
+): ClientTool<any, any>[] {
+  return spotlightExpose(entries);
 }

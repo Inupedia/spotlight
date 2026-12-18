@@ -64,9 +64,20 @@ const imports = [
     assert(mod) {
       assertExport(mod, "createSpotlight", this.id);
       assertExport(mod, "spotlightExpose", this.id);
+      assertExport(mod, "defineSpotlightBindings", this.id);
+      assertExport(mod, "elementPlusAdapter", this.id);
       assertExport(mod, "useSpotlight", this.id);
+      assertExport(mod, "useSpotlightReady", this.id);
       assertExport(mod, "useSpotlightResource", this.id);
       assertExport(mod, "useSpotlightContext", this.id);
+    },
+  },
+  {
+    id: "@inupedia/spotlight/node",
+    assert(mod) {
+      assertExport(mod, "scanProjectCapabilities", this.id);
+      assertExport(mod, "generateIntegrationCostReport", this.id);
+      assertExport(mod, "formatIntegrationCostReportMarkdown", this.id);
     },
   },
   {

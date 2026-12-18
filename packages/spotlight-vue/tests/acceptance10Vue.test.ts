@@ -1,0 +1,395 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it } from "vitest";
+import { createApp, defineComponent, h, nextTick, ref } from "vue";
+import { createPinia, setActivePinia } from "pinia";
+import { clearAutoDiscoveredToolsForTests } from "@inupedia/spotlight-client";
+import {
+  SPOTLIGHT_SCOPE_KEY,
+  createSpotlight,
+  elementPlusAdapter,
+  getSpotlightClientTools,
+  isGatedElementPlusButton,
+  useSpotlight,
+  useSpotlightContext,
+  useSpotlightReady,
+  useSpotlightStore,
+  type SpotlightRouterLike,
+  type SpotlightScope,
+} from "../src/index.js";
+import { resetDynamicScopeForTests } from "../src/runtime/dynamicScope.js";
+import { resetSpotlightRuntimeForTests } from "../src/testing/index.js";
+
+afterEach(() => {
+  document.body.innerHTML = "";
+  resetSpotlightRuntimeForTests();
+  resetDynamicScopeForTests();
+  clearAutoDiscoveredToolsForTests();
+});
+
+describe("Spotlight 1.0 Vue Acceptance Suite (#3-UI, #7, #8, #9, #11-ElementPlus)", () => {
+  it("Acceptance #3 (Vue UI): manages interactive pendingToolApproval prompt lifecycle and fail-closed decision", async () => {
+    setActivePinia(createPinia());
+    const store = useSpotlightStore();
+    expect(store.pendingToolApproval).toBeNull();
+
+    const approvalPromise = store.requestToolApproval({
+      correlationId: "corr-ui-1",
+      toolName: "archiveProject",
+      description: "归档测试项目",
+      input: { projectId: "p-1" },
+      riskLevel: "high",
+    });
+
+    expect(store.pendingToolApproval).toMatchObject({
+      correlationId: "corr-ui-1",
+      toolName: "archiveProject",
+    });
+
+    store.decidePendingToolApproval(false);
+    await expect(approvalPromise).resolves.toBe(false);
+    expect(store.pendingToolApproval).toBeNull();
+
+    const approvalPromise2 = store.requestToolApproval({
+      correlationId: "corr-ui-2",
+      toolName: "archiveProject",
+      input: { projectId: "p-2" },
+    });
+    store.decidePendingToolApproval(true);
+    await expect(approvalPromise2).resolves.toBe(true);
+    expect(store.pendingToolApproval).toBeNull();
+  });
+
+  it("Acceptance #7: isolates tools, uiContext slices, and ready barriers across two concurrent Vue instances (0 cross-window execution)", async () => {
+    const hostA = document.createElement("div");
+    const hostB = document.createElement("div");
+    document.body.append(hostA, hostB);
+
+    let appACalled = 0;
+    let appBCalled = 0;
+
+    const AppA = defineComponent({
+      setup() {
+        useSpotlightContext("tenant", () => ({ app: "alpha" }));
+        useSpotlight({
+          pingAlpha: {
+            description: "Ping Alpha only",
+            handler: () => {
+              appACalled += 1;
+              return "alpha-ok";
+            },
+          },
+        });
+        return () => h("div", "App A");
+      },
+    });
+
+    const AppB = defineComponent({
+      setup() {
+        useSpotlightContext("tenant", () => ({ app: "beta" }));
+        useSpotlight({
+          pingBeta: {
+            description: "Ping Beta only",
+            handler: () => {
+              appBCalled += 1;
+              return "beta-ok";
+            },
+          },
+        });
+        return () => h("div", "App B");
+      },
+    });
+
+    const appA = createApp(AppA);
+    appA.use(createPinia());
+    appA.use(
+      createSpotlight({
+        projectId: "proj-a",
+        server: "http://localhost:8787",
+        enabled: false,
+        isolateAutoDiscovered: true,
+      }),
+    );
+    appA.mount(hostA);
+
+    const appB = createApp(AppB);
+    appB.use(createPinia());
+    appB.use(
+      createSpotlight({
+        projectId: "proj-b",
+        server: "http://localhost:8787",
+        enabled: false,
+        isolateAutoDiscovered: true,
+      }),
+    );
+    appB.mount(hostB);
+
+    const scopeA = (appA._context.provides as Record<symbol, unknown>)[
+      SPOTLIGHT_SCOPE_KEY as unknown as symbol
+    ] as SpotlightScope;
+    const scopeB = (appB._context.provides as Record<symbol, unknown>)[
+      SPOTLIGHT_SCOPE_KEY as unknown as symbol
+    ] as SpotlightScope;
+    const regA = getSpotlightClientTools(scopeA);
+    const regB = getSpotlightClientTools(scopeB);
+
+    expect(regA.has("pingAlpha")).toBe(true);
+    expect(regA.has("pingBeta")).toBe(false);
+    expect(regB.has("pingBeta")).toBe(true);
+    expect(regB.has("pingAlpha")).toBe(false);
+
+    expect(scopeA.composeEffectiveUiContext()).toEqual({
+      tenant: { app: "alpha" },
+    });
+    expect(scopeB.composeEffectiveUiContext()).toEqual({
+      tenant: { app: "beta" },
+    });
+
+    await regA.execute("pingAlpha", {});
+    expect(appACalled).toBe(1);
+    expect(appBCalled).toBe(0);
+
+    appA.unmount();
+    appB.unmount();
+  });
+
+  it("Acceptance #8: dynamically updates navigateToRoute after post-login router.addRoute()", async () => {
+    const routes = [
+      { path: "/login", name: "Login", meta: { title: "登录" } },
+    ];
+    const currentRoute = ref(routes[0]!);
+    const afterEachHooks: Array<() => void> = [];
+
+    const mockRouter: SpotlightRouterLike = {
+      currentRoute,
+      getRoutes: () => [...routes],
+      addRoute(parentOrRoute: unknown, maybeRoute?: unknown) {
+        const record = (maybeRoute ?? parentOrRoute) as {
+          path: string;
+          name?: string;
+          meta?: Record<string, unknown>;
+        };
+        routes.push({
+          path: record.path,
+          name: record.name ?? "Dynamic",
+          meta: { title: String(record.meta?.title ?? record.path) },
+        });
+        return () => {};
+      },
+      afterEach(guard) {
+        afterEachHooks.push(() => guard());
+        return () => {};
+      },
+      async push(to) {
+        const targetPath = typeof to === "string" ? to : String(to.path ?? "");
+        const matched = routes.find((r) => r.path === targetPath);
+        if (matched) currentRoute.value = matched;
+        for (const fn of afterEachHooks) fn();
+      },
+    };
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const app = createApp({ render: () => h("div") });
+    app.use(createPinia());
+    app.use(
+      createSpotlight({
+        router: mockRouter,
+        projectId: "rbac-app",
+        server: "http://localhost:8787",
+        enabled: false,
+      }),
+    );
+    app.mount(host);
+
+    const reg = getSpotlightClientTools();
+    // With only 1 public route (/login), navigateToRoute is omitted until navigable routes exist
+    expect(
+      reg.listActiveDescriptors().find((t) => t.name === "navigateToRoute"),
+    ).toBeUndefined();
+
+    // Simulate post-login RBAC dynamic route injection
+    mockRouter.addRoute!({
+      path: "/admin/audit",
+      name: "AdminAudit",
+      meta: { title: "审计中心" },
+    });
+    await nextTick();
+
+    const updatedNav = getSpotlightClientTools()
+      .listActiveDescriptors()
+      .find((t) => t.name === "navigateToRoute");
+    expect(
+      (updatedNav?.inputSchema as { properties?: { path?: { enum?: string[] } } })
+        ?.properties?.path?.enum,
+    ).toEqual(["/login", "/admin/audit"]);
+
+    const navResult = await reg.execute("navigateToRoute", {
+      path: "/admin/audit",
+    });
+    expect(navResult).toMatchObject({
+      ok: true,
+      path: "/admin/audit",
+      title: "审计中心",
+    });
+
+    app.unmount();
+  });
+
+  it("Acceptance #9: awaits useSpotlightReady async/GIS barrier before snapshotting state and degrades gracefully on timeout", async () => {
+    const gisLoaded = ref(false);
+    const loadedLayers = ref<string[]>([]);
+
+    const GisScene = defineComponent({
+      setup() {
+        useSpotlightReady(() => gisLoaded.value, {
+          label: "cesium-ecology-layers",
+          timeoutMs: 1_000,
+        });
+        useSpotlightContext("gis", () => ({
+          ready: gisLoaded.value,
+          layers: [...loadedLayers.value],
+        }));
+        return () => h("div", "Cesium Scene");
+      },
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const app = createApp(GisScene);
+    app.use(createPinia());
+    app.use(
+      createSpotlight({
+        projectId: "gis-app",
+        server: "http://localhost:8787",
+        enabled: false,
+      }),
+    );
+    app.mount(host);
+
+    const scope = (app._context.provides as Record<symbol, unknown>)[
+      SPOTLIGHT_SCOPE_KEY as unknown as symbol
+    ] as SpotlightScope;
+
+    setTimeout(() => {
+      loadedLayers.value = ["生态保护红线", "自然保护区"];
+      gisLoaded.value = true;
+    }, 60);
+
+    const readyRes = await scope.waitForReady({ timeoutMs: 1_000 });
+    expect(readyRes.ready).toBe(true);
+    expect(readyRes.timedOut).toEqual([]);
+    expect(scope.composeEffectiveUiContext()).toEqual({
+      gis: {
+        ready: true,
+        layers: ["生态保护红线", "自然保护区"],
+      },
+    });
+
+    // Verify graceful timeout degradation when scene stays busy
+    gisLoaded.value = false;
+    const timeoutRes = await scope.waitForReady({ timeoutMs: 50 });
+    expect(timeoutRes.ready).toBe(false);
+    expect(timeoutRes.timedOut).toContain("cesium-ecology-layers");
+
+    app.unmount();
+  });
+
+  it("Acceptance #11 (Element Plus L1 adapter): inspects tables/tabs, switches tabs, fills filters, and blocks danger/submit buttons by default", async () => {
+    const container = document.createElement("div");
+    container.id = "ep-host";
+    container.innerHTML = `
+      <div class="el-tabs">
+        <div class="el-tabs__item is-active" id="tab-1">工程进度</div>
+        <div class="el-tabs__item" id="tab-2">投资概览</div>
+      </div>
+      <div class="el-form-item">
+        <label class="el-form-item__label">标段名称：</label>
+        <input type="text" id="filter-input" value="" />
+      </div>
+      <div class="el-table">
+        <div class="el-table__header-wrapper"><table><thead><tr><th>标段</th><th>状态</th></tr></thead></table></div>
+        <div class="el-table__body-wrapper"><table><tbody><tr class="el-table__row"><td>二郎山隧洞</td><td>正常施工</td></tr></tbody></table></div>
+      </div>
+      <button class="el-button" id="btn-refresh">刷新视图</button>
+      <button class="el-button el-button--danger" id="btn-delete">删除标段</button>
+      <button class="el-button" type="submit" id="btn-submit">提交审批</button>
+    `;
+    document.body.appendChild(container);
+
+    const tab2 = container.querySelector("#tab-2") as HTMLElement;
+    let tab2Clicked = false;
+    tab2.addEventListener("click", () => {
+      tab2Clicked = true;
+      container.querySelector("#tab-1")?.classList.remove("is-active");
+      tab2.classList.add("is-active");
+    });
+
+    let deleteClicked = false;
+    const deleteBtn = container.querySelector("#btn-delete")!;
+    deleteBtn.addEventListener("click", () => {
+      deleteClicked = true;
+    });
+    expect(isGatedElementPlusButton(deleteBtn)).toBe(true);
+    expect(
+      isGatedElementPlusButton(container.querySelector("#btn-submit")!),
+    ).toBe(true);
+
+    const mountTarget = document.createElement("div");
+    document.body.appendChild(mountTarget);
+    const app = createApp({ render: () => h("div") });
+    app.use(createPinia());
+    app.use(
+      createSpotlight({
+        projectId: "ep-demo",
+        server: "http://localhost:8787",
+        enabled: false,
+        isolateAutoDiscovered: true,
+        adapters: [elementPlusAdapter({ rootSelector: "#ep-host" })],
+      }),
+    );
+    app.mount(mountTarget);
+
+    const reg = getSpotlightClientTools();
+    const toolNames = reg.listActiveDescriptors().map((t) => t.name);
+    expect(toolNames).toEqual(
+      expect.arrayContaining([
+        "ep_inspect_page",
+        "ep_switch_tab",
+        "ep_close_overlay",
+        "ep_set_filter_field",
+      ]),
+    );
+    // Zero button-click tools exposed by default!
+    expect(toolNames.some((n) => n.startsWith("ep_click_"))).toBe(false);
+
+    const inspection = (await reg.execute("ep_inspect_page", {})) as {
+      tables: Array<{ columns: string[]; previewRows: string[][] }>;
+      buttons: { safeUi: string[]; gated: string[] };
+    };
+    expect(inspection.tables[0]).toMatchObject({
+      columns: ["标段", "状态"],
+      previewRows: [["二郎山隧洞", "正常施工"]],
+    });
+    expect(inspection.buttons.gated).toEqual(
+      expect.arrayContaining(["删除标段", "提交审批"]),
+    );
+
+    const switchRes = await reg.execute("ep_switch_tab", {
+      label: "投资概览",
+    });
+    expect(switchRes).toMatchObject({ ok: true, switchedTo: "投资概览" });
+    expect(tab2Clicked).toBe(true);
+
+    const filterRes = await reg.execute("ep_set_filter_field", {
+      field: "标段名称",
+      value: "二郎山",
+    });
+    expect(filterRes).toMatchObject({ ok: true, value: "二郎山" });
+    expect(
+      (container.querySelector("#filter-input") as HTMLInputElement).value,
+    ).toBe("二郎山");
+    expect(deleteClicked).toBe(false);
+
+    app.unmount();
+  });
+});

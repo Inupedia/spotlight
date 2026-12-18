@@ -63,6 +63,7 @@ export {
 } from "./skillScriptPath.js";
 export * from "./appClient.js";
 export * from "./expose.js";
+export * from "./turnDriver.js";
 export type {
   SpotlightResourceRef,
   SpotlightResourceSearchInput,

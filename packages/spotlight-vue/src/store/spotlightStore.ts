@@ -281,6 +281,17 @@ export type SpotlightPendingUserQuestion = {
   questions: SpotlightUserQuestionPrompt[];
 };
 
+export type SpotlightPendingToolApproval = {
+  turnId: string;
+  correlationId: string;
+  name: string;
+  displayName?: string;
+  input: Record<string, unknown>;
+  reason?: string;
+};
+
+const pendingApprovalResolvers = new Map<string, (approved: boolean) => void>();
+
 export type SpotlightActionCardDisplay = {
   id: string;
   title: string;
@@ -301,6 +312,7 @@ export const useSpotlightStore = defineStore("spotlight", {
     executionEvents: [] as SpotlightExecutionEvent[],
     pendingSkillPermission: null as SpotlightSkillPermissionRequest | null,
     pendingUserQuestion: null as SpotlightPendingUserQuestion | null,
+    pendingToolApproval: null as SpotlightPendingToolApproval | null,
     actionCards: [] as SpotlightActionCardDisplay[],
     recentQuestions: [] as string[],
     suggestedQuestions: [] as string[],
@@ -377,6 +389,14 @@ export const useSpotlightStore = defineStore("spotlight", {
     },
 
     cancelPipeline() {
+      if (this.pendingToolApproval) {
+        const resolver = pendingApprovalResolvers.get(
+          this.pendingToolApproval.correlationId,
+        );
+        pendingApprovalResolvers.delete(this.pendingToolApproval.correlationId);
+        this.pendingToolApproval = null;
+        resolver?.(false);
+      }
       if (this.pipelineAbortController) {
         cancelRemoteSpotlightRunForSignal(this.pipelineAbortController.signal);
         this.pipelineAbortController.abort();
@@ -523,6 +543,7 @@ export const useSpotlightStore = defineStore("spotlight", {
       this.executionEvents = [];
       this.pendingSkillPermission = null;
       this.pendingUserQuestion = null;
+      this.pendingToolApproval = null;
       this.actionCards = [];
       this.error = "";
       this.result = null;
@@ -548,6 +569,41 @@ export const useSpotlightStore = defineStore("spotlight", {
 
     setPendingUserQuestion(question: SpotlightPendingUserQuestion) {
       this.pendingUserQuestion = question;
+    },
+
+    requestToolApproval(
+      request: SpotlightPendingToolApproval,
+      signal?: AbortSignal,
+    ): Promise<boolean> {
+      return new Promise<boolean>((resolve) => {
+        const finish = (approved: boolean) => {
+          pendingApprovalResolvers.delete(request.correlationId);
+          if (
+            this.pendingToolApproval?.correlationId === request.correlationId
+          ) {
+            this.pendingToolApproval = null;
+          }
+          resolve(approved);
+        };
+        pendingApprovalResolvers.set(request.correlationId, finish);
+        this.pendingToolApproval = request;
+        if (signal) {
+          if (signal.aborted) {
+            finish(false);
+            return;
+          }
+          signal.addEventListener("abort", () => finish(false), { once: true });
+        }
+      });
+    },
+
+    decidePendingToolApproval(approved: boolean) {
+      const pending = this.pendingToolApproval;
+      if (!pending) return;
+      const resolver = pendingApprovalResolvers.get(pending.correlationId);
+      pendingApprovalResolvers.delete(pending.correlationId);
+      this.pendingToolApproval = null;
+      resolver?.(approved);
     },
 
     clearPendingUserQuestion(requestId?: string) {
@@ -662,6 +718,7 @@ export const useSpotlightStore = defineStore("spotlight", {
       this.lastMemoryReplay = null;
       this.lastMemoryDecision = null;
       this.pendingUserQuestion = null;
+      this.pendingToolApproval = null;
       this.actionCards = [];
       this.executionEvents = [];
       const userQuestion = this.prompt.trim();

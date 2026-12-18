@@ -2,11 +2,24 @@ export {
   createSpotlight,
   type CreateSpotlightOptions,
   type SpotlightRouterLike,
+  type SpotlightRuntimeAdapter,
 } from "./createSpotlight.js";
+export {
+  elementPlusAdapter,
+  inspectElementPlusDom,
+  isGatedElementPlusButton,
+  type ElementPlusAdapterOptions,
+  type ElementPlusAuthorizedAction,
+} from "./adapters/elementPlusAdapter.js";
 export {
   useSpotlight,
   type UseSpotlightOptions,
 } from "./composables/useSpotlight.js";
+export {
+  useSpotlightReady,
+  waitForSpotlightReady,
+  type UseSpotlightReadyOptions,
+} from "./composables/useSpotlightReady.js";
 export {
   useSpotlightResource,
   type UseSpotlightResourceAction,
@@ -38,7 +51,18 @@ export {
   SPOTLIGHT_CLIENT_TOOLS_KEY,
   SPOTLIGHT_APP_CLIENT_KEY,
   SPOTLIGHT_HTTP_KEY,
+  SPOTLIGHT_SCOPE_KEY,
+  type SpotlightScope,
 } from "./plugin.js";
+export {
+  createSpotlightScope,
+  resolveCurrentSpotlightScope,
+  withSpotlightScope,
+  type CreateSpotlightScopeOptions,
+  type SpotlightReadyBarrier,
+  type SpotlightWaitForReadyOptions,
+  type SpotlightWaitForReadyResult,
+} from "./runtime/dynamicScope.js";
 
 export {
   useSpotlightStore,
@@ -58,6 +82,7 @@ export {
   type SubIntentConfig,
   type SpotlightSkillPermissionRequest,
   type SpotlightPendingUserQuestion,
+  type SpotlightPendingToolApproval,
   type SpotlightActionCardDisplay,
 } from "./store/spotlightStore.js";
 

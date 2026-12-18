@@ -32,3 +32,19 @@ export {
   type ValidateSpotlightCapabilitiesInput,
   type ValidateSpotlightCapabilitiesResult,
 } from "./capabilities/validateCapabilities.js";
+export {
+  scanProjectCapabilities,
+  generateIntegrationCostReport,
+  formatIntegrationCostReportMarkdown,
+  type CapabilityClassificationLevel,
+  type ProjectCapabilityScanResult,
+  type ScanProjectCapabilitiesOptions,
+  type ScannedBoundTool,
+  type ScannedCandidateAction,
+  type ScannedFunctionParam,
+  type ScannedL1UiSurface,
+  type ScannedL3EngineModule,
+  type ScannedRouteCapability,
+  type ScannedSpotlightFileTouch,
+  type SpotlightIntegrationCostReport,
+} from "./scanner/projectScanner.js";

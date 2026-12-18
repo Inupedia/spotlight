@@ -11,6 +11,7 @@ import {
   type SpotlightSkillRegistration,
   type SpotlightThread,
   type SpotlightToolApprovalRequest,
+  type SpotlightToolApprovalResponse,
   type SpotlightTurn,
   type SpotlightTurnEvent,
   type SpotlightTurnStartRequest,
@@ -29,6 +30,7 @@ import {
   type ClientTool,
 } from "./clientTool.js";
 import type { SpotlightResourceProvider } from "./resourceProvider.js";
+import { executeSpotlightTurnStream } from "./turnDriver.js";
 
 export interface SpotlightAppClientOptions extends SpotlightClientConfig {
   toolManifest?:
@@ -349,151 +351,63 @@ export class SpotlightAppClient {
     const { signal, threadId, onEvent, onDelta, ...request } = options;
     const thread = await this.startThread(threadId, signal);
     const turn = await this.startTurn(thread.id, { ...request, input }, signal);
-    const events: SpotlightTurnEvent[] = [];
-    const items = new Map<string, SpotlightItem>();
-    const submitted = new Set<string>();
-    let finalResponse = "";
-    let summary: SpotlightRunResult["summary"];
-    for await (const event of this.streamTurn(turn.id, signal)) {
-      events.push(event);
-      onEvent?.(event);
-      if (event.type === "item.delta") {
-        const existing = items.get(event.itemId);
-        if (existing && existing.type === "agent_message") {
-          items.set(event.itemId, {
-            ...existing,
-            text: `${existing.text}${event.delta}`,
-          });
-        } else {
-          items.set(event.itemId, {
-            id: event.itemId,
-            type: "agent_message",
-            text: event.delta,
-            status: "in_progress",
-            startedAt: event.at,
+    const outcome = await executeSpotlightTurnStream({
+      turnId: turn.id,
+      stream: this.streamTurn(turn.id, signal),
+      signal,
+      onEvent,
+      onDelta,
+      approveTool: this.options.approveTool,
+      answerQuestion: this.options.answerQuestion,
+      executeTool: async ({ turnId, item, reportProgress, signal: runSig }) => {
+        if (this.options.executeTool) {
+          return this.options.executeTool({
+            turnId,
+            item,
+            reportProgress,
+            signal: runSig,
           });
         }
-        onDelta?.(event.delta, event.itemId);
-        continue;
-      }
-      if (
-        event.type === "item.started" ||
-        event.type === "item.updated" ||
-        event.type === "item.completed"
-      ) {
-        items.set(event.item.id, event.item);
-        const clientRequest =
-          event.item.type === "tool_call"
-            ? event.item.clientRequest
-            : undefined;
-        if (
-          event.item.type === "tool_call" &&
-          event.item.status === "waiting_for_client" &&
-          clientRequest &&
-          !submitted.has(clientRequest.correlationId)
-        ) {
-          submitted.add(clientRequest.correlationId);
-          let approved = !clientRequest.approvalRequired;
-          if (!approved && this.options.approveTool) {
-            approved = await this.options.approveTool({
-              turnId: turn.id,
-              item: event.item,
-              reason: clientRequest.approvalReason,
-            });
-          }
-          if (clientRequest.approvalRequired) {
-            await this.submitToolApproval(
-              turn.id,
-              {
-                correlationId: clientRequest.correlationId,
-                approved,
-                inputDigest: clientRequest.inputDigest,
-              },
-              signal,
-            ).catch(() => undefined);
-          }
-          const reportProgress = (summaryText: string) => {
-            const clean = summaryText.trim();
-            if (!clean) return;
-            void this.submitToolProgress(
-              turn.id,
-              {
-                correlationId: clientRequest.correlationId,
-                summary: clean,
-              },
-              signal,
-            ).catch(() => undefined);
-          };
-          const result = !approved
-            ? { success: false, error: "Tool execution was not approved" }
-            : this.options.executeTool
-              ? await this.options.executeTool({
-                  turnId: turn.id,
-                  item: event.item,
-                  reportProgress,
-                  signal,
-                })
-              : this.toolRegistry?.has(event.item.tool)
-                ? await this.toolRegistry
-                    .executeResult(event.item.tool, event.item.arguments, {
-                      reportProgress,
-                      signal,
-                    })
-                    .then((result) =>
-                      result.success
-                        ? { success: true, output: result }
-                        : {
-                            success: false,
-                            error: result.error.message,
-                            errorCode: result.error.code,
-                          },
-                    )
-                : {
-                    success: false,
-                    error: `Client tool is not registered: ${event.item.tool}`,
-                  };
-          await this.submitToolResult(
-            turn.id,
+        if (this.toolRegistry?.has(item.tool)) {
+          const result = await this.toolRegistry.executeResult(
+            item.tool,
+            item.arguments,
             {
-              correlationId: clientRequest.correlationId,
-              ...result,
+              reportProgress,
+              signal: runSig,
             },
-            signal,
           );
-        } else if (
-          event.item.type === "user_question" &&
-          event.item.status === "waiting_for_client" &&
-          this.options.answerQuestion &&
-          !submitted.has(`question:${event.item.requestId}`)
-        ) {
-          submitted.add(`question:${event.item.requestId}`);
-          const answers = await this.options.answerQuestion({
-            turnId: turn.id,
-            item: event.item,
-          });
-          await this.submitUserQuestionAnswer(
-            turn.id,
-            {
-              requestId: event.item.requestId,
-              answers,
-            },
-            signal,
-          );
+          return result.success
+            ? { success: true, output: result }
+            : {
+                success: false,
+                error: result.error.message,
+                errorCode: result.error.code,
+              };
         }
-      } else if (event.type === "turn.failed") {
-        throw new Error(event.error.message);
-      } else if (event.type === "turn.completed") {
-        finalResponse = event.finalResponse;
-        summary = event.summary;
-      }
+        return {
+          success: false,
+          error: `Client tool is not registered: ${item.tool}`,
+        };
+      },
+      submitToolApproval: (id, approval, sig) =>
+        this.submitToolApproval(id, approval, sig),
+      submitToolProgress: (id, progress, sig) =>
+        this.submitToolProgress(id, progress, sig),
+      submitToolResult: (id, res, sig) => this.submitToolResult(id, res, sig),
+      submitUserQuestionAnswer: (id, answer, sig) =>
+        this.submitUserQuestionAnswer(id, answer, sig),
+    });
+    if (outcome.failedError) {
+      throw new Error(outcome.failedError.message);
     }
     return {
       thread,
       turn,
-      events,
-      items: [...items.values()],
-      finalResponse,
-      summary,
+      events: outcome.events,
+      items: outcome.items,
+      finalResponse: outcome.finalResponse,
+      summary: outcome.summary,
     };
   }
 
@@ -588,7 +502,7 @@ export class SpotlightAppClient {
     turnId: string,
     approval: SpotlightToolApprovalRequest,
     signal?: AbortSignal,
-  ): Promise<{ ok: true }> {
+  ): Promise<SpotlightToolApprovalResponse> {
     return this.http.postJson(
       `/v1/turns/${encodeURIComponent(turnId)}/approvals`,
       approval,

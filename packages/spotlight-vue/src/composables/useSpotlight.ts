@@ -13,7 +13,11 @@ import {
   type ClientTool,
   type SpotlightActionEntry,
 } from "@inupedia/spotlight-client";
-import { registerDynamicTools } from "../runtime/dynamicScope.js";
+import {
+  registerDynamicTools,
+  resolveCurrentSpotlightScope,
+  type SpotlightScope,
+} from "../runtime/dynamicScope.js";
 
 export interface UseSpotlightOptions {
   /**
@@ -22,6 +26,8 @@ export interface UseSpotlightOptions {
    * or `() => sceneStore.level === 3`).
    */
   enabled?: boolean | Ref<boolean> | (() => boolean);
+  /** Optional explicit SpotlightScope override for multi-instance hosts. */
+  scope?: SpotlightScope;
 }
 
 function readEnabled(
@@ -48,6 +54,7 @@ export function useSpotlight(
 ): () => void {
   const tools = normalizeActionEntries(actions);
   const instance = getCurrentInstance();
+  const scope = resolveCurrentSpotlightScope(options.scope);
 
   let unregister: (() => void) | null = null;
   let componentActive = !instance;
@@ -55,7 +62,7 @@ export function useSpotlight(
   const syncRegistration = () => {
     const shouldMount = componentActive && readEnabled(options.enabled);
     if (shouldMount && !unregister) {
-      unregister = registerDynamicTools(tools);
+      unregister = registerDynamicTools(tools, scope);
     } else if (!shouldMount && unregister) {
       unregister();
       unregister = null;

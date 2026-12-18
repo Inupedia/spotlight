@@ -1,10 +1,13 @@
 {
   "name": "@inupedia/spotlight",
-  "version": "1.0.0-rc.1",
+  "version": "1.0.0",
   "description": "Unified L0-L3 progressive frontend SDK for Inupedia Spotlight 1.0",
   "type": "module",
   "license": "MIT",
   "author": "inupedia",
+  "bin": {
+    "spotlight": "./dist/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -17,6 +20,10 @@
     "./vite": {
       "types": "./dist/vite.d.ts",
       "import": "./dist/vite.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
     },
     "./protocol": {
       "types": "./dist/protocol.d.ts",

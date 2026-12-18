@@ -5,7 +5,11 @@ import {
   onMounted,
   onUnmounted,
 } from "vue";
-import { registerDynamicContextSlice } from "../runtime/dynamicScope.js";
+import {
+  registerDynamicContextSlice,
+  resolveCurrentSpotlightScope,
+  type SpotlightScope,
+} from "../runtime/dynamicScope.js";
 
 /**
  * Declare a live UI context slice bound to the current Vue component's lifecycle.
@@ -16,13 +20,15 @@ import { registerDynamicContextSlice } from "../runtime/dynamicScope.js";
 export function useSpotlightContext<T>(
   key: string,
   getter: () => T,
+  options?: { scope?: SpotlightScope },
 ): () => void {
   const instance = getCurrentInstance();
+  const scope = resolveCurrentSpotlightScope(options?.scope);
   let unregister: (() => void) | null = null;
 
   const mountSlice = () => {
     if (!unregister) {
-      unregister = registerDynamicContextSlice(key, getter);
+      unregister = registerDynamicContextSlice(key, getter, scope);
     }
   };
 

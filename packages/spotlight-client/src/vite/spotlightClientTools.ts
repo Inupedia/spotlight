@@ -839,6 +839,9 @@ function shouldInclude(id: string, include: string | RegExp): boolean {
   const clean = id.split("?", 1)[0]!;
   if ((!/\.[cm]?[jt]sx?$/.test(clean) && !clean.endsWith(".vue")) || clean.includes("node_modules"))
     return false;
+  if (/(?:^|\/)spotlight\.config\.[cm]?[jt]s$/u.test(clean)) {
+    return true;
+  }
   return typeof include === "string"
     ? clean.includes(include)
     : include.test(clean);
@@ -1593,6 +1596,7 @@ export function transformSpotlightClientTools(
     !code.includes("defineResourceProvider") &&
     !code.includes("@spotlight") &&
     !code.includes("spotlightExpose") &&
+    !code.includes("defineSpotlightBindings") &&
     !code.includes("useSpotlight") &&
     !code.includes("createSpotlight")
   ) {
@@ -1728,9 +1732,9 @@ export function transformSpotlightClientTools(
         }
         return;
       }
-      const isExpose = t.isIdentifier(path.node.callee, {
-        name: "spotlightExpose",
-      });
+      const isExpose =
+        t.isIdentifier(path.node.callee, { name: "spotlightExpose" }) ||
+        t.isIdentifier(path.node.callee, { name: "defineSpotlightBindings" });
       const isScopedUse = t.isIdentifier(path.node.callee, {
         name: "useSpotlight",
       });
@@ -1756,30 +1760,68 @@ export function transformSpotlightClientTools(
             objectProperty(inlineObj, "schema") ||
               objectProperty(inlineObj, "params"),
           );
-          const handlerProp = objectProperty(inlineObj, "handler");
+          const handlerProp =
+            objectProperty(inlineObj, "handler") ??
+            objectProperty(inlineObj, "fn");
           let inferredInput: JsonSchema = {
             type: "object",
             properties: {},
             additionalProperties: false,
           };
-          if (
-            !hasSchema &&
-            handlerProp &&
-            t.isObjectProperty(handlerProp) &&
-            (t.isArrowFunctionExpression(handlerProp.value) ||
-              t.isFunctionExpression(handlerProp.value))
-          ) {
-            try {
-              inferredInput = inputSchema(handlerProp.value, typeCtx);
-              edits.push({
-                kind: "insert",
-                position: inlineObj.start! + 1,
-                text: `schema:{input:${JSON.stringify(inferredInput)}},`,
-              });
-            } catch {
-              // leave runtime paramsSpecToJsonSchema fallback if untyped
+          let inferredDoc: ParsedSpotlightJsDoc | null = null;
+          if (!hasSchema && handlerProp && t.isObjectProperty(handlerProp)) {
+            if (
+              t.isArrowFunctionExpression(handlerProp.value) ||
+              t.isFunctionExpression(handlerProp.value)
+            ) {
+              try {
+                inferredInput = inputSchema(handlerProp.value, typeCtx);
+                edits.push({
+                  kind: "insert",
+                  position: inlineObj.start! + 1,
+                  text: `schema:{input:${JSON.stringify(inferredInput)}},`,
+                });
+              } catch {
+                // leave runtime paramsSpecToJsonSchema fallback if untyped
+              }
+            } else if (t.isIdentifier(handlerProp.value)) {
+              const targetLocalName = handlerProp.value.name;
+              const resolved = resolveIndexedFunction(targetLocalName, typeCtx);
+              if (resolved) {
+                inferredDoc = parseSpotlightJsDocFromComments(
+                  resolved.decl.leadingComments,
+                );
+                try {
+                  const binding = inferExposedFunctionBinding(
+                    toolName,
+                    resolved.decl,
+                    inferredDoc,
+                    resolved.fileCtx,
+                  );
+                  inferredInput = binding.inputSchema;
+                  edits.push({
+                    kind: "insert",
+                    position: inlineObj.start! + 1,
+                    text: `schema:{input:${JSON.stringify(inferredInput)}},`,
+                  });
+                  edits.push({
+                    kind: "replace",
+                    start: handlerProp.start!,
+                    end: handlerProp.end!,
+                    text: `handler:${binding.callAdapterJs(targetLocalName)}`,
+                  });
+                } catch {
+                  // fallback to runtime function invocation
+                }
+              }
             }
           }
+          const resolvedDescription =
+            descProp &&
+            t.isObjectProperty(descProp) &&
+            t.isStringLiteral(descProp.value)
+              ? description
+              : inferredDoc?.description || description;
           const tierProp = objectProperty(inlineObj, "tier");
           const declaredTier =
             tierProp &&
@@ -1790,24 +1832,27 @@ export function transformSpotlightClientTools(
             )
               ? (tierProp.value.value as ToolTier)
               : undefined;
-          const confirmProp = objectProperty(inlineObj, "confirm");
+          const confirmProp =
+            objectProperty(inlineObj, "confirm") ??
+            objectProperty(inlineObj, "requiresConfirmation");
           const confirm =
             Boolean(
               confirmProp &&
                 t.isObjectProperty(confirmProp) &&
                 t.isBooleanLiteral(confirmProp.value, { value: true }),
-            );
+            ) || Boolean(inferredDoc?.confirm);
+          const effectiveTier = declaredTier ?? inferredDoc?.tier;
           const sideEffect = deriveSideEffectFromDoc({
             confirm,
-            tier: declaredTier,
+            tier: effectiveTier,
           });
           onDescriptor?.(
             withTier({
               name: toolName,
               version: "1.0.0",
-              description,
+              description: resolvedDescription,
               inputSchema: inferredInput,
-              tier: declaredTier,
+              tier: effectiveTier,
               ...(isScopedUse ? { deferLoading: true } : {}),
               sideEffect,
               replayPolicy: confirm ? "never" : "safe",
@@ -2049,9 +2094,20 @@ export function transformSpotlightClientTools(
 }
 
 function scanSpotlightAnnotatedModules(rootDir: string): string[] {
-  const srcDir = join(rootDir, "src");
-  if (!existsSync(srcDir)) return [];
   const found: string[] = [];
+  for (const rootConfig of [
+    "spotlight.config.ts",
+    "spotlight.config.mts",
+    "spotlight.config.js",
+    "spotlight.config.mjs",
+  ]) {
+    const candidate = join(rootDir, rootConfig);
+    if (existsSync(candidate)) {
+      found.push(candidate);
+    }
+  }
+  const srcDir = join(rootDir, "src");
+  if (!existsSync(srcDir)) return found.sort();
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
@@ -2061,7 +2117,11 @@ function scanSpotlightAnnotatedModules(rootDir: string): string[] {
       } else if (/\.[cm]?tsx?$/u.test(entry.name) && !entry.name.endsWith(".d.ts")) {
         try {
           const content = readFileSync(full, "utf8");
-          if (content.includes("@spotlight") || content.includes("spotlightExpose(")) {
+          if (
+            content.includes("@spotlight") ||
+            content.includes("spotlightExpose(") ||
+            content.includes("defineSpotlightBindings(")
+          ) {
             found.push(full);
           }
         } catch {
@@ -2071,7 +2131,7 @@ function scanSpotlightAnnotatedModules(rootDir: string): string[] {
     }
   };
   walk(srcDir);
-  return found.sort();
+  return Array.from(new Set(found)).sort();
 }
 
 const VIRTUAL_MANIFEST_ID = "virtual:spotlight-manifest";

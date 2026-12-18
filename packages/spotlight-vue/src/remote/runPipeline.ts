@@ -1,3 +1,4 @@
+import { executeSpotlightTurnStream } from "@inupedia/spotlight-client";
 import type {
   HostToolEffect,
   SpotlightMemoryDecision,
@@ -34,6 +35,9 @@ import {
 import {
   collectActiveToolDescriptors,
   composeEffectiveUiContext,
+  resolveCurrentSpotlightScope,
+  withSpotlightScope,
+  type SpotlightScope,
 } from "../runtime/dynamicScope.js";
 import {
   ensureHostToolsManifest,
@@ -48,6 +52,7 @@ const activeRunBySignal = new WeakMap<AbortSignal, string>();
 export interface SpotlightPipelineRunOptions {
   forceMemoryRefresh?: boolean;
   interactionMode?: "text" | "voice";
+  scope?: SpotlightScope;
   onVoiceSentence?: (sentence: {
     index: number;
     text: string;
@@ -863,12 +868,14 @@ async function buildRemotePayload(
         : "当前没有可用模型，请先刷新模型列表。",
     );
   }
-  const hostManifest = await ensureHostToolsManifest(signal);
-  const config = getSpotlightConfig();
-  const uiContext = composeEffectiveUiContext(config.getUiContext);
+  const scope = resolveCurrentSpotlightScope(options?.scope);
+  const hostManifest = await ensureHostToolsManifest(signal, scope);
+  const config = getSpotlightConfig(scope);
+  const uiContext = composeEffectiveUiContext(config.getUiContext, scope);
   const activeTools = collectActiveToolDescriptors(
     resolveConfiguredStaticTools(config),
     (uiContext ?? {}) as Record<string, unknown>,
+    scope,
   );
   const recentHistory = Array.isArray(session.conversationHistory)
     ? session.conversationHistory.slice(-MAX_FALLBACK_CONVERSATION_HISTORY)
@@ -915,24 +922,25 @@ export async function runRemoteSpotlightPipeline(
   api: HandlerApi,
   options?: SpotlightPipelineRunOptions,
 ): Promise<SpotlightPipelineRunOutcome> {
-  const signal = api.getSignal();
-  const { payload, hostManifest } = await buildRemotePayload(
-    userQuestion,
-    signal,
-    options,
-  );
-  const allowedHostNames = new Set(hostManifest.tools.map((t) => t.name));
-  const sideEffectMap = new Map(
-    hostManifest.tools.map((tool) => [tool.name, tool.sideEffect]),
-  );
-  const lookup: ToolLaneLookup = {
-    sideEffectByName: sideEffectMap,
-  };
-  const client = getSpotlightAppClient();
+  const scope = resolveCurrentSpotlightScope(options?.scope);
+  return withSpotlightScope(scope, async () => {
+    const signal = api.getSignal();
+    const { payload, hostManifest } = await buildRemotePayload(
+      userQuestion,
+      signal,
+      { ...options, scope },
+    );
+    const allowedHostNames = new Set(hostManifest.tools.map((t) => t.name));
+    const sideEffectMap = new Map(
+      hostManifest.tools.map((tool) => [tool.name, tool.sideEffect]),
+    );
+    const lookup: ToolLaneLookup = {
+      sideEffectByName: sideEffectMap,
+    };
+    const client = getSpotlightAppClient(scope);
   const session = useAgentSessionStore();
   const thread = await client.startThread(session.sessionId, signal);
   const turn = await client.startTurn(thread.id, payload, signal);
-  const submitted = new Set<string>();
   if (signal) {
     activeRunBySignal.set(signal, turn.id);
     signal.addEventListener(
@@ -943,57 +951,121 @@ export async function runRemoteSpotlightPipeline(
       { once: true },
     );
   }
-  for await (const event of client.streamTurn(turn.id, signal)) {
-    if (
-      (event.type === "item.started" ||
-        event.type === "item.updated" ||
-        event.type === "item.completed") &&
-      event.item.type === "voice_sentence"
-    ) {
-      options?.onVoiceSentence?.({
-        index: event.item.index,
-        text: event.item.text,
-        generation: event.item.generation,
-      });
-    }
-    await applyLifecycleEvent(api, event, lookup);
-    if (
-      (event.type === "item.started" || event.type === "item.updated") &&
-      event.item.type === "tool_call" &&
-      event.item.status === "waiting_for_client" &&
-      event.item.clientRequest &&
-      !submitted.has(event.item.clientRequest.correlationId)
-    ) {
-      const correlationId = event.item.clientRequest.correlationId;
-      submitted.add(correlationId);
-      const call = {
-        id: event.item.id,
-        name: event.item.tool,
-        input: event.item.arguments,
-        displayName: event.item.displayName,
-      };
-      const approvalRequired = event.item.clientRequest.approvalRequired === true;
-      const approved = !approvalRequired || Boolean(
-        await getSpotlightConfig().approveTool?.({
-          name: call.name,
-          displayName: call.displayName,
-          input: call.input,
-          reason: event.item.clientRequest.approvalReason,
-        }),
-      );
-      if (approvalRequired) {
-        await client
-          .submitToolApproval(
-            turn.id,
-            {
-              correlationId,
-              approved,
-              inputDigest: event.item.clientRequest.inputDigest,
-            },
-            signal,
-          )
-          .catch(() => undefined);
+
+  let completedOutcome: SpotlightPipelineRunOutcome | null = null;
+
+  const outcome = await executeSpotlightTurnStream({
+    turnId: turn.id,
+    stream: client.streamTurn(turn.id, signal),
+    signal,
+    onEvent: async (event) => {
+      if (
+        (event.type === "item.started" ||
+          event.type === "item.updated" ||
+          event.type === "item.completed") &&
+        event.item.type === "voice_sentence"
+      ) {
+        options?.onVoiceSentence?.({
+          index: event.item.index,
+          text: event.item.text,
+          generation: event.item.generation,
+        });
       }
+      await applyLifecycleEvent(api, event, lookup);
+      if (event.type !== "item.delta") {
+        await paintYield();
+      }
+      if (event.type === "turn.completed") {
+        const metadata = event.metadata ?? {};
+        const sessionPatch = metadata.sessionPatch as
+          | Parameters<
+              ReturnType<typeof useAgentSessionStore>["applySessionPatch"]
+            >[0]
+          | undefined;
+        if (sessionPatch) session.applySessionPatch(sessionPatch);
+        completedOutcome = {
+          command: null,
+          memoryReplay:
+            (metadata.memoryReplay as SpotlightPipelineRunOutcome["memoryReplay"]) ??
+            null,
+          memoryDecision:
+            (metadata.memoryDecision as SpotlightPipelineRunOutcome["memoryDecision"]) ??
+            null,
+          assistantReply: event.finalResponse,
+        };
+      }
+    },
+      approveTool: async ({ turnId, item, reason }) => {
+        const config = getSpotlightConfig(scope);
+      if (config.approveTool) {
+        return Boolean(
+          await config.approveTool({
+            name: item.tool,
+            displayName: item.displayName,
+            input: item.arguments,
+            reason,
+          }),
+        );
+      }
+      const { useSpotlightStore } = await import("../store/spotlightStore.js");
+      return useSpotlightStore().requestToolApproval(
+        {
+          turnId,
+          correlationId: item.clientRequest?.correlationId ?? item.id,
+          name: item.tool,
+          displayName: item.displayName,
+          input: item.arguments,
+          reason,
+        },
+        signal,
+      );
+    },
+    onToolDenied: ({ item, reason }) => {
+      settleHostToolCall(
+        api,
+        {
+          id: item.id,
+          name: item.tool,
+          input: item.arguments,
+          displayName: item.displayName,
+        },
+        {
+          success: false,
+          error: reason || "Tool execution was not approved",
+          errorCode: "TOOL_APPROVAL_REQUIRED",
+          trace: [],
+          executionTarget: "host",
+        },
+        lookup,
+      );
+    },
+    onApprovalError: ({ item, error }) => {
+      settleHostToolCall(
+        api,
+        {
+          id: item.id,
+          name: item.tool,
+          input: item.arguments,
+          displayName: item.displayName,
+        },
+        {
+          success: false,
+          error: error.message,
+          errorCode: "TOOL_APPROVAL_REQUIRED",
+          trace: [],
+          executionTarget: "host",
+        },
+        lookup,
+      );
+      api.setError(error.message);
+    },
+    executeTool: async ({ item, reportProgress, signal: runSig }) => {
+      const call = {
+        id: item.id,
+        name: item.tool,
+        input: item.arguments,
+        displayName: item.displayName,
+      };
       const onProgress = (summary: string) => {
         const clean = summary.trim();
         if (!clean) return;
@@ -1008,76 +1080,60 @@ export async function runRemoteSpotlightPipeline(
             status: "running",
           },
         ]);
-        void client
-          .submitToolProgress(turn.id, { correlationId, summary: clean }, signal)
-          .catch(() => undefined);
+        reportProgress(clean);
       };
-      const result: import("../types/toolResult.js").ToolResult<unknown> = approved
-        ? await executeRemoteHostTool(call, api, {
-            allowedHostNames,
-            onProgress,
-            signal,
-          })
-        : {
-            success: false as const,
-            error: "Tool execution was not approved",
-            errorCode: "TOOL_APPROVAL_REQUIRED",
-            trace: [],
-            executionTarget: "host" as const,
-          };
-      settleHostToolCall(api, call, result, lookup);
-      // Allow Vue component mounts / reactive `useSpotlight()` watchers triggered by
-      // this tool execution (e.g. opening a dialog or switching scene) to settle first!
+      const res = await executeRemoteHostTool(call, api, {
+        allowedHostNames,
+        onProgress,
+        signal: runSig,
+        scope,
+      });
+      settleHostToolCall(api, call, res, lookup);
+      return {
+        success: res.success,
+        output: res.data,
+        error: res.error,
+        errorCode: res.errorCode,
+        trace: res.trace,
+      };
+    },
+    afterToolExecuted: async ({ signal: runSig }) => {
       await nextTick();
-      const currentConfig = getSpotlightConfig();
+      const currentConfig = getSpotlightConfig(scope);
+      await scope.waitForReady({
+        timeoutMs: currentConfig.pageReadyTimeoutMs ?? 5_000,
+        signal: runSig,
+      });
       const nextUiContext = composeEffectiveUiContext(
         currentConfig.getUiContext,
+        scope,
       );
       const nextActiveTools = collectActiveToolDescriptors(
         resolveConfiguredStaticTools(currentConfig),
         (nextUiContext ?? {}) as Record<string, unknown>,
+        scope,
       );
       for (const tool of nextActiveTools) {
         allowedHostNames.add(tool.name);
         sideEffectMap.set(tool.name, tool.sideEffect);
       }
-      await client.submitToolResult(
-        turn.id,
-        {
-          correlationId,
-          success: result.success,
-          output: result.data,
-          error: result.error,
-          errorCode: result.errorCode,
-          trace: result.trace,
-          uiContext: nextUiContext,
-          activeTools: nextActiveTools,
-        },
-        signal,
-      );
-      continue;
-    }
-    if (event.type !== "item.delta") {
-      await paintYield();
-    }
-    if (event.type === "turn.failed") {
-      throw new Error(event.error.message);
-    }
-    if (event.type === "turn.completed") {
-      const metadata = event.metadata ?? {};
-      const sessionPatch = metadata.sessionPatch as Parameters<
-        ReturnType<typeof useAgentSessionStore>["applySessionPatch"]
-      >[0] | undefined;
-      if (sessionPatch) session.applySessionPatch(sessionPatch);
       return {
-        command: null,
-        memoryReplay: (metadata.memoryReplay as SpotlightPipelineRunOutcome["memoryReplay"]) ?? null,
-        memoryDecision: (metadata.memoryDecision as SpotlightPipelineRunOutcome["memoryDecision"]) ?? null,
-        assistantReply: event.finalResponse,
+        uiContext: nextUiContext,
+        activeTools: nextActiveTools,
       };
-    }
+    },
+    submitToolApproval: (id, approval, sig) =>
+      client.submitToolApproval(id, approval, sig),
+    submitToolProgress: (id, progress, sig) =>
+      client.submitToolProgress(id, progress, sig),
+    submitToolResult: (id, res, sig) => client.submitToolResult(id, res, sig),
+  });
+
+  if (outcome.failedError) {
+    throw new Error(outcome.failedError.message);
   }
-  return { command: null };
+  return completedOutcome ?? { command: null };
+  });
 }
 
 export async function cancelRemoteSpotlightRun(runId: string) {

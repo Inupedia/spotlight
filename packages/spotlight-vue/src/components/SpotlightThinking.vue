@@ -666,6 +666,43 @@
       </div>
 
       <section
+        v-if="pendingApproval"
+        class="thinking-bar-question-card thinking-bar-approval-card"
+        aria-live="assertive"
+      >
+        <div class="thinking-bar-question-item">
+          <div class="thinking-bar-question-title">
+            <span class="thinking-bar-question-badge">安全确认</span>
+            <span>是否允许执行「{{ pendingApproval.displayName || pendingApproval.name }}」？</span>
+          </div>
+          <p v-if="pendingApproval.reason" class="thinking-bar-question-detail">
+            {{ pendingApproval.reason }}
+          </p>
+          <pre
+            v-if="Object.keys(pendingApproval.input || {}).length > 0"
+            class="thinking-bar-question-detail"
+            style="margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(15, 23, 42, 0.06); font-size: 12px; overflow-x: auto;"
+          >{{ JSON.stringify(pendingApproval.input, null, 2) }}</pre>
+          <div class="thinking-bar-question-options">
+            <button
+              type="button"
+              class="thinking-bar-question-option active"
+              @click="$emit('decide-approval', true)"
+            >
+              <span class="thinking-bar-question-option-label">允许执行</span>
+            </button>
+            <button
+              type="button"
+              class="thinking-bar-question-option"
+              @click="$emit('decide-approval', false)"
+            >
+              <span class="thinking-bar-question-option-label">取消执行</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section
         v-if="pendingQuestion"
         class="thinking-bar-question-card"
         aria-live="polite"
@@ -971,6 +1008,14 @@ const props = defineProps<{
     requestId: string;
     questions: SpotlightUserQuestionPrompt[];
   } | null;
+  pendingApproval?: {
+    turnId: string;
+    correlationId: string;
+    name: string;
+    displayName?: string;
+    input: Record<string, unknown>;
+    reason?: string;
+  } | null;
   actionCards?: Array<{
     id: string;
     title: string;
@@ -983,6 +1028,7 @@ const emit = defineEmits<{
   close: [];
   "force-refresh": [];
   "answer-question": [answers: SpotlightUserQuestionAnswerEntry[]];
+  "decide-approval": [approved: boolean];
   "select-action": [action: SpotlightActionCardAction];
 }>();
 

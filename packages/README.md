@@ -1,54 +1,57 @@
-# Inupedia Spotlight SDK packages
+# Inupedia Spotlight 1.0 SDK Packages
 
 | Package | npm name | Role |
 | --- | --- | --- |
-| `spotlight-protocol` | `@inupedia/spotlight-protocol` | Client、Server 共享协议 |
-| `spotlight-client` | `@inupedia/spotlight-client` | Client Tool、HTTP 与构建清单 |
-| `spotlight-vue` | `@inupedia/spotlight-vue` | Vue Plugin、UI Shell 与远程执行管线 |
-| `spotlight-memory` | `@inupedia/spotlight-memory` | 可选的旧版答案缓存原语；Spotlight Server Agent 主链路不再使用 |
+| `spotlight` | `@inupedia/spotlight` | 统一 L0–L3 前端 SDK（`.`, `./vue`, `./vite`, `./node`, `./protocol`, `./style.css`）及 `spotlight` CLI（`scan` / `report`） |
+| `spotlight-protocol` | `@inupedia/spotlight-protocol` | Client / Server 共享 v1 协议、SSE 事件与审批契约 |
+| `spotlight-client` | `@inupedia/spotlight-client` | 框架无关 Client Tool 运行时、统一 `turnDriver`、Vite 跨文件 TS 推导插件与 Node 静态扫描器 |
+| `spotlight-vue` | `@inupedia/spotlight-vue` | Vue 3.4/3.5 UI Shell、`createSpotlight`、`SpotlightScope` 多实例隔离、`elementPlusAdapter`、`useSpotlightReady` |
+| `spotlight-server` | `@inupedia/spotlight-server` | 基于 `@deepseek-ai/dsh` 的无头 Agent Server（可信能力清单防提权、双端 fail-closed 审批、SQLite 会话持久化与 TTL/LRU 回收） |
+| `spotlight-memory` | `@inupedia/spotlight-memory` | 可选独立记忆原语包 |
 
-## 最小接入
+## 零业务改动接入（Vue 3 + Vite）
 
 ```ts
-/** 打开指定视频。 */
-export const openVideo = defineClientTool(
-  async ({ videoId }: { videoId: string }): Promise<void> => {
-    await videoService.open(videoId);
+// spotlight.config.ts
+import { defineSpotlightBindings } from "@inupedia/spotlight";
+import { listVideos, openVideo } from "@/service/video";
+
+export default defineSpotlightBindings({
+  listVideos: {
+    description: "查询可用监控视频列表",
+    handler: listVideos,
   },
-);
-
-export const spotlightConfig = defineSpotlightConfig({
-  serverUrl: "/spotlight-api",
-  projectId: "my-project",
-  frontendBuildId: import.meta.env.VITE_BUILD_SHA,
-  tools: [openVideo],
+  openVideo: {
+    description: "按视频 ID 打开监控画面",
+    handler: openVideo,
+  },
 });
 ```
-
-非 Vue 项目可以直接使用统一入口：
 
 ```ts
-const client = createSpotlightAppClient({
-  serverUrl: "/spotlight-api",
-  projectId: "my-project",
-  tools: [openVideo],
-  skills: [videoSkill],
-});
+// src/main.ts
+import { createSpotlight, elementPlusAdapter } from "@inupedia/spotlight";
+import "@inupedia/spotlight/style.css";
+import "../spotlight.config";
 
-const thread = client.thread();
-const answer = await thread.run("打开 1 号视频");
+app.use(
+  createSpotlight({
+    serverUrl: "/spotlight-api",
+    projectId: "my-project",
+    router,
+    adapters: [elementPlusAdapter()],
+  }),
+);
 ```
 
-构建期自动推导导出名、JSDoc 和 TypeScript 类型。前端不需要了解 LangChain；Server 将可信清单转换为 LangChain Tool，并用 LangGraph 编排关键多步工作流。
+非 Vue 项目可直接使用框架无关客户端 `createSpotlightAppClient`（共享同一套 fail-closed `turnDriver` 执行链路）。完整说明见 [前端低侵入接入指南](../docs/client-tools.md)。
 
-完整说明见 [Client Tool 接入指南](../docs/client-tools.md)。
-
-## 构建与发布
+## 构建与校验
 
 ```bash
 pnpm install
-pnpm test
 pnpm build
+pnpm test:ci
 ```
 
-发布前必须从本仓库构建，CI 会校验所有 package export。Node-only 能力必须留在 `/node` 子入口，不能进入浏览器主入口。
+发布前由 CI 自动校验所有 package exports 与无 Node-only 浏览器泄漏（`smoke-package-imports.mjs`）。

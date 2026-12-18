@@ -1,9 +1,5 @@
-import { createHash } from "node:crypto";
 import { createUserMessage, type LlmAdapter } from "@deepseek-ai/dsh-llm";
 import {
-  CAPABILITY_SECURITY_LIMITS_V1,
-  deriveToolTier,
-  isToolTierReplaySafe,
   validateJsonSchemaValue,
   type AgentUiContext,
   type CreateRunRequest,
@@ -21,7 +17,6 @@ import {
   type ToolTraceEvent,
 } from "@inupedia/spotlight-protocol";
 import type {
-  HostActionBridge,
   HostActionCall,
   ProjectPack,
   RunAuthContext,
@@ -29,6 +24,12 @@ import type {
   SpotlightToolCallInfo,
 } from "./contracts.js";
 import type { SpotlightDurableState } from "./durableState.js";
+import {
+  HostActionCoordinator,
+  computeInputDigest,
+  type CompleteHostActionResult,
+  type DecideHostApprovalResult,
+} from "./hostActionCoordinator.js";
 import { SpotlightLifecycleProjector } from "./lifecycleAdapter.js";
 import { SpotlightPolicyEngine } from "./policy.js";
 import {
@@ -36,6 +37,8 @@ import {
   isMemoryReadEnabled,
 } from "./safety.js";
 import { prepareRunSkills } from "./skills.js";
+import { resolveTrustedActiveTools } from "./trustedTools.js";
+import { UserQuestionCoordinator } from "./userQuestionCoordinator.js";
 import {
   SPOTLIGHT_DSH_PROVIDER,
   SpotlightDshRuntime,
@@ -47,6 +50,9 @@ import {
   SpotlightKnowledgeController,
   SpotlightSkillScopeController,
 } from "./dsh/index.js";
+
+export { computeInputDigest };
+export type { CompleteHostActionResult, DecideHostApprovalResult };
 
 export type SpotlightServerRunEventBody =
   | {
@@ -178,29 +184,6 @@ type RunRequest = CreateRunRequest & {
 type RunSubscriber = (event: SpotlightServerRunEvent) => void;
 type TurnSubscriber = (event: SpotlightTurnEvent) => void;
 
-interface PendingHostAction {
-  correlationId: string;
-  call: HostActionCall;
-  inputDigest: string;
-  resolve: (result: HostToolResultRequest) => void;
-  reject: (error: Error) => void;
-  /** Milliseconds elapsed while a browser was actually attached. */
-  connectedMs: number;
-  startedAt: number;
-  dispatches: number;
-  replaySafe: boolean;
-  approvalRequired: boolean;
-  approvalGranted: boolean;
-  approvalReason?: string;
-}
-
-interface PendingUserQuestion {
-  requestId: string;
-  questions: SpotlightUserQuestionPrompt[];
-  resolve: (answers: SpotlightUserQuestionAnswerEntry[]) => void;
-  reject: (error: Error) => void;
-}
-
 export interface DshSessionControllers {
   skills: SpotlightSkillScopeController;
   context: SpotlightFrontendContextController;
@@ -214,14 +197,15 @@ interface RunState {
   sessionId: string | null;
   subjectId?: string;
   request: RunRequest;
+  trustedTools: ReadonlyMap<string, FrontendToolDescriptorV1>;
   knownTools: Map<string, FrontendToolDescriptorV1>;
   events: SpotlightServerRunEvent[];
   turnEvents: SpotlightTurnEvent[];
   projector: SpotlightLifecycleProjector;
   subscribers: Set<RunSubscriber>;
   turnSubscribers: Set<TurnSubscriber>;
-  pending: Map<string, PendingHostAction>;
-  pendingQuestions: Map<string, PendingUserQuestion>;
+  hostCoordinator: HostActionCoordinator;
+  questionCoordinator: UserQuestionCoordinator;
   controller: AbortController;
   cancelAgent: (() => void) | null;
   status: SpotlightRunStatus;
@@ -234,7 +218,6 @@ interface RunState {
   hostRedispatches: number;
   invokedClientTools: string[];
   invokedKnowledgeTools: number;
-  watchdog: NodeJS.Timeout | null;
   contextCharacters: number;
   outputCharacters: number;
   assistantResponseEmitted: boolean;
@@ -253,39 +236,30 @@ export interface RunManagerOptions {
   resolveModelId?: (modelId: string) => string;
   preferenceStore?: SpotlightPreferenceStore;
   sessionsDir?: string;
+  /** Idle TTL (ms) before an inactive DSH session handle is flushed and evicted from RAM. */
+  sessionIdleTtlMs?: number;
+  /** Maximum concurrent live DSH session handles kept in RAM. */
+  maxLiveSessions?: number;
   /** Budget for a host call while a browser is attached. */
   hostActionTimeoutMs?: number;
-  /** Total wall-clock budget for a host call, including time spent disconnected. */
+  /** Total wall-clock budget for a host call, including time spent disconnected or awaiting approval. */
   hostActionMaxWaitMs?: number;
   runTtlMs?: number;
   durableState?: SpotlightDurableState;
-  /** When true, require explicit POST /v1/turns/:turnId/approvals before accepting risky tool results. */
+  /**
+   * Require explicit POST /v1/turns/:turnId/approvals before accepting risky tool results.
+   * Defaults to `true` (fail-closed).
+   */
   enforceServerApprovals?: boolean;
+  /**
+   * When true, reject any runtime `activeTools` entry not declared in the build/session
+   * `clientToolManifest`. Defaults to `false` (manifest tools are still strictly protected
+   * against risk/confirmation downgrade).
+   */
+  enforceTrustedManifest?: boolean;
 }
 
-const HOST_WATCHDOG_TICK_MS = 500;
 const MAX_REMEMBERED_EXPIRED_RUNS = 1_000;
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) {
-    return `[${value.map(canonicalJson).join(",")}]`;
-  }
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return `{${Object.keys(record)
-      .filter((key) => record[key] !== undefined)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
-
-export function computeInputDigest(input: unknown): string {
-  return `sha256:${createHash("sha256")
-    .update(canonicalJson(input))
-    .digest("hex")}`;
-}
 
 function estimateTokensCjkAware(text: string): number {
   if (!text) return 0;
@@ -303,22 +277,6 @@ function estimateTokensCjkAware(text: string): number {
   }
   const nonCjk = Math.max(0, text.length - cjk);
   return Math.ceil(cjk * 1.1 + nonCjk / 4);
-}
-
-function boundJsonBytes<T>(
-  value: T,
-  maxBytes: number,
-  fallback: (bytes: number) => T,
-): T {
-  if (value === undefined) return value;
-  try {
-    const serialized = JSON.stringify(value);
-    const bytes = Buffer.byteLength(serialized, "utf8");
-    if (bytes <= maxBytes) return value;
-    return fallback(bytes);
-  } catch {
-    return value;
-  }
 }
 
 function validateStructuredOutput(
@@ -352,8 +310,6 @@ function extractFallbackSessionText(session: {
   seq: number;
   eventAt?: (seq: number) => unknown;
 }): string {
-  // In rare cases where a custom adapter finishes without streaming text-delta,
-  // inspect trailing session events backwards for the latest assistant message.
   if (typeof session.eventAt !== "function") return "";
   for (let seq = Number(session.seq); seq >= 1; seq -= 1) {
     const event = session.eventAt(seq) as
@@ -408,12 +364,17 @@ export class RunManager {
         llmAdapter: this.options.llmAdapter,
         defaultModel: this.options.modelConfig?.model,
         sessionsDir: this.options.sessionsDir,
+        sessionIdleTtlMs: this.options.sessionIdleTtlMs,
+        maxLiveSessions: this.options.maxLiveSessions,
       });
     }
     return this.runtimePromise;
   }
 
   async dispose(): Promise<void> {
+    for (const run of this.runs.values()) {
+      run.hostCoordinator.stopWatchdog();
+    }
     if (this.ownsRuntime && this.runtimePromise) {
       const rt = await this.runtimePromise.catch(() => null);
       await rt?.dispose();
@@ -483,20 +444,19 @@ export class RunManager {
           }),
     ]);
 
-    const ok = durableOk && knowledgeCheck.ok && webCheck.ok;
     return {
-      ok,
+      ok: durableOk && knowledgeCheck.ok && webCheck.ok,
       checks: {
         durableState: { ok: durableOk },
         knowledge: {
           ok: knowledgeCheck.ok,
           provider: knowledgeProvider?.id ?? null,
-          ...(knowledgeCheck.detail ? { detail: knowledgeCheck.detail } : {}),
+          detail: knowledgeCheck.detail,
         },
         webSearch: {
           ok: webCheck.ok,
           provider: webProvider?.id ?? null,
-          ...(webCheck.detail ? { detail: webCheck.detail } : {}),
+          detail: webCheck.detail,
         },
       },
     };
@@ -529,35 +489,120 @@ export class RunManager {
     );
     const startEvent = projector.startEvent();
 
-    const knownTools = new Map<string, FrontendToolDescriptorV1>();
-    for (const tool of request.clientToolManifest?.tools ?? []) {
-      knownTools.set(tool.name, tool);
+    const manifestTools = request.clientToolManifest?.tools ?? [];
+    if (manifestTools.length > 0) {
+      assertRegisterableClientTools(manifestTools);
     }
-    for (const tool of request.activeTools ?? []) {
-      knownTools.set(tool.name, tool);
+    const trustedTools = new Map<string, FrontendToolDescriptorV1>();
+    for (const tool of manifestTools) {
+      trustedTools.set(tool.name, tool);
     }
+
+    const knownTools = new Map<string, FrontendToolDescriptorV1>(trustedTools);
+    let sanitizedInitialActive: FrontendToolDescriptorV1[] | undefined;
+    if (Array.isArray(request.activeTools)) {
+      sanitizedInitialActive = resolveTrustedActiveTools({
+        trustedTools,
+        activeTools: request.activeTools,
+        enforceTrustedManifest: this.options.enforceTrustedManifest === true,
+      });
+      for (const tool of sanitizedInitialActive) {
+        knownTools.set(tool.name, tool);
+      }
+    }
+
+    const sanitizedRequest: RunRequest = sanitizedInitialActive
+      ? { ...request, activeTools: sanitizedInitialActive }
+      : request;
 
     const contextChars =
-      (request.userQuestion?.length ?? 0) +
-      (request.uiContext ? JSON.stringify(request.uiContext).length : 0);
+      (sanitizedRequest.userQuestion?.length ?? 0) +
+      (sanitizedRequest.uiContext
+        ? JSON.stringify(sanitizedRequest.uiContext).length
+        : 0);
 
-    const run: RunState = {
+    // Forward reference used by coordinator callbacks.
+    // eslint-disable-next-line prefer-const
+    let run!: RunState;
+
+    const hostCoordinator = new HostActionCoordinator({
+      runId: id,
+      policy: this.policy,
+      turnPolicy: sanitizedRequest.policy,
+      trustedTools,
+      knownTools,
+      durableState: this.options.durableState,
+      enforceServerApprovals: this.options.enforceServerApprovals !== false,
+      enforceTrustedManifest: this.options.enforceTrustedManifest === true,
+      hostActionTimeoutMs: this.options.hostActionTimeoutMs ?? 30_000,
+      hostActionMaxWaitMs: this.options.hostActionMaxWaitMs ?? 180_000,
+      hasActiveSubscribers: () => this.hasActiveSubscribers(run),
+      onDispatch: ({
+        correlationId,
+        call,
+        dispatch,
+        isRedispatch,
+        inputDigest,
+        approvalRequired,
+        approvalReason,
+        approvalPending,
+      }) => {
+        run.hostDispatches += 1;
+        if (isRedispatch) run.hostRedispatches += 1;
+        this.emit(run, {
+          type: "host_action_request",
+          at: Date.now(),
+          iteration: run.step,
+          request: {
+            correlationId,
+            call,
+            dispatch,
+            inputDigest,
+            approvalRequired,
+            approvalReason,
+            approvalPending,
+          },
+        });
+      },
+      onProgress: (call, summary) => {
+        this.emit(run, {
+          type: "tool_progress",
+          at: Date.now(),
+          iteration: run.step,
+          call: { ...call, target: "browser" },
+          summary,
+        });
+      },
+      onObservedUiContext: (uiContext) => {
+        run.observed = uiContext;
+      },
+      onResumeRunning: (detail) => {
+        if (run.status === "waiting_for_host") {
+          this.setStatus(run, "running", detail);
+        }
+      },
+    });
+
+    const questionCoordinator = new UserQuestionCoordinator();
+
+    run = {
       id,
       sessionId,
-      subjectId: request.auth?.subjectId,
-      request,
+      subjectId: sanitizedRequest.auth?.subjectId,
+      request: sanitizedRequest,
+      trustedTools,
       knownTools,
       events: [],
       turnEvents: [startEvent],
       projector,
       subscribers: new Set(),
       turnSubscribers: new Set(),
-      pending: new Map(),
-      pendingQuestions: new Map(),
+      hostCoordinator,
+      questionCoordinator,
       controller: new AbortController(),
       cancelAgent: null,
       status: "running",
-      observed: request.uiContext,
+      observed: sanitizedRequest.uiContext,
       startedAt,
       seq: 0,
       step: 0,
@@ -566,7 +611,6 @@ export class RunManager {
       hostRedispatches: 0,
       invokedClientTools: [],
       invokedKnowledgeTools: 0,
-      watchdog: null,
       contextCharacters: contextChars,
       outputCharacters: 0,
       assistantResponseEmitted: false,
@@ -579,7 +623,7 @@ export class RunManager {
       const bucket = this.runsBySession.get(sessionId) ?? new Set<string>();
       bucket.add(id);
       this.runsBySession.set(sessionId, bucket);
-      const { auth: _auth, ...storableRequest } = request;
+      const { auth: _auth, ...storableRequest } = sanitizedRequest;
       this.options.durableState?.startTurn(
         {
           id,
@@ -654,7 +698,7 @@ export class RunManager {
     }
     if (isTerminalStatus(run.status)) return () => undefined;
     run.subscribers.add(listener);
-    this.redispatchPendingHostActions(run);
+    run.hostCoordinator.redispatchOnReconnect(run.status === "waiting_for_host");
     return () => {
       run.subscribers.delete(listener);
       this.noteConnectionLoss(run);
@@ -675,7 +719,7 @@ export class RunManager {
     }
     if (isTerminalStatus(run.status)) return () => undefined;
     run.turnSubscribers.add(listener);
-    this.redispatchPendingHostActions(run);
+    run.hostCoordinator.redispatchOnReconnect(run.status === "waiting_for_host");
     return () => {
       run.turnSubscribers.delete(listener);
       this.noteConnectionLoss(run);
@@ -688,7 +732,7 @@ export class RunManager {
   ): boolean {
     return (
       event.type === "host_action_request" &&
-      run.pending.has(event.request.correlationId)
+      run.hostCoordinator.pending.has(event.request.correlationId)
     );
   }
 
@@ -701,7 +745,7 @@ export class RunManager {
       event.item.type === "tool_call" &&
       event.item.status === "waiting_for_client" &&
       Boolean(event.item.clientRequest?.correlationId) &&
-      run.pending.has(event.item.clientRequest!.correlationId)
+      run.hostCoordinator.pending.has(event.item.clientRequest!.correlationId)
     );
   }
 
@@ -739,15 +783,10 @@ export class RunManager {
   private finish(run: RunState, body: SpotlightServerRunEventBody): void {
     if (isTerminalStatus(run.status)) return;
     run.status = body.type === "run_completed" ? "completed" : "failed";
-    this.stopWatchdog(run);
-    for (const pending of run.pending.values()) {
-      pending.reject(new Error("Run finished before the host replied"));
-    }
-    run.pending.clear();
-    for (const q of run.pendingQuestions.values()) {
-      q.reject(new Error("Run finished before user answered question"));
-    }
-    run.pendingQuestions.clear();
+    run.hostCoordinator.cancelAll("Run finished before the host replied");
+    run.questionCoordinator.cancelAll(
+      "Run finished before user answered question",
+    );
     this.emit(run, body);
     this.options.durableState?.finishTurn(
       run.id,
@@ -777,102 +816,16 @@ export class RunManager {
     this.expired.add(run.id);
   }
 
-  private hostBridge(run: RunState): HostActionBridge {
-    return {
-      request: (call) =>
-        new Promise<HostToolResultRequest>((resolve, reject) => {
-          const descriptor = run.knownTools.get(call.name);
-          if (!descriptor) {
-            reject(new Error(`TOOL_NOT_REGISTERED: ${call.name}`));
-            return;
-          }
-          const decision = this.policy.evaluate(descriptor, run.request.policy);
-          if (decision.action === "deny") {
-            reject(new Error(`TOOL_POLICY_DENIED: ${decision.reason}`));
-            return;
-          }
-          const correlationId = crypto.randomUUID();
-          const inputDigest = computeInputDigest(call.input);
-          const approvalRequired = decision.action === "require_approval";
-          const approvalReason =
-            decision.action === "require_approval"
-              ? decision.reason
-              : undefined;
-          if (approvalRequired) {
-            this.options.durableState?.recordToolApprovalPending({
-              turnId: run.id,
-              correlationId,
-              toolName: call.name,
-              inputDigest,
-              reason: approvalReason,
-            });
-          }
-          run.pending.set(correlationId, {
-            correlationId,
-            call,
-            inputDigest,
-            resolve,
-            reject,
-            connectedMs: 0,
-            startedAt: Date.now(),
-            dispatches: 0,
-            replaySafe: isToolTierReplaySafe(deriveToolTier(descriptor)),
-            approvalRequired,
-            approvalGranted: !approvalRequired,
-            approvalReason,
-          });
-          this.startWatchdog(run);
-          this.dispatchHostAction(run, correlationId);
-        }),
-    };
-  }
-
-  private dispatchHostAction(run: RunState, correlationId: string): void {
-    const pending = run.pending.get(correlationId);
-    if (!pending) return;
-    pending.dispatches += 1;
-    run.hostDispatches += 1;
-    if (pending.dispatches > 1) run.hostRedispatches += 1;
-    this.emit(run, {
-      type: "host_action_request",
-      at: Date.now(),
-      iteration: run.step,
-      request: {
-        correlationId,
-        call: pending.call,
-        dispatch: pending.dispatches,
-        inputDigest: pending.inputDigest,
-        approvalRequired: pending.approvalRequired,
-        approvalReason: pending.approvalReason,
-        approvalPending: pending.approvalRequired && !pending.approvalGranted,
-      },
-    });
-  }
-
-  private redispatchPendingHostActions(run: RunState): void {
-    if (run.pending.size === 0) return;
-    if (run.status === "waiting_for_host") {
-      this.setStatus(
-        run,
-        "running",
-        "浏览器已重新连接，正在重发未完成的页面调用。",
-      );
-    }
-    for (const pending of run.pending.values()) {
-      if (pending.dispatches === 0) continue;
-      if (!pending.replaySafe) continue;
-      this.dispatchHostAction(run, pending.correlationId);
-    }
-  }
-
   private hasActiveSubscribers(run: RunState): boolean {
     return run.subscribers.size > 0 || run.turnSubscribers.size > 0;
   }
 
   private noteConnectionLoss(run: RunState): void {
     if (
+      isTerminalStatus(run.status) ||
       this.hasActiveSubscribers(run) ||
-      (run.pending.size === 0 && run.pendingQuestions.size === 0)
+      (run.hostCoordinator.pending.size === 0 &&
+        run.questionCoordinator.pending.size === 0)
     ) {
       return;
     }
@@ -883,82 +836,16 @@ export class RunManager {
     );
   }
 
-  private startWatchdog(run: RunState): void {
-    if (run.watchdog) return;
-    const connectedBudget = this.options.hostActionTimeoutMs ?? 30_000;
-    const totalBudget = this.options.hostActionMaxWaitMs ?? 180_000;
-    const timer = setInterval(() => {
-      if (run.pending.size === 0) {
-        this.stopWatchdog(run);
-        return;
-      }
-      const attached = this.hasActiveSubscribers(run);
-      const now = Date.now();
-      for (const pending of [...run.pending.values()]) {
-        if (attached) pending.connectedMs += HOST_WATCHDOG_TICK_MS;
-        const failure =
-          attached && pending.connectedMs >= connectedBudget
-            ? `Client tool timed out: ${pending.call.name}`
-            : now - pending.startedAt >= totalBudget
-              ? `Browser never came back for: ${pending.call.name}`
-              : null;
-        if (!failure) continue;
-        run.pending.delete(pending.correlationId);
-        pending.reject(new Error(failure));
-      }
-      if (run.pending.size === 0) this.stopWatchdog(run);
-    }, HOST_WATCHDOG_TICK_MS);
-    timer.unref();
-    run.watchdog = timer;
-  }
-
-  private stopWatchdog(run: RunState): void {
-    if (!run.watchdog) return;
-    clearInterval(run.watchdog);
-    run.watchdog = null;
-  }
-
   decideHostApproval(
     runId: string,
     request: SpotlightToolApprovalRequest,
     decidedBy?: string,
-  ):
-    | { ok: true; status: "approved" | "denied"; inputDigest: string }
-    | {
-        ok: false;
-        code:
-          | "CLIENT_TOOL_CALL_NOT_FOUND"
-          | "APPROVAL_INPUT_DIGEST_MISMATCH";
-      } {
+  ): DecideHostApprovalResult {
     const run = this.runs.get(runId);
-    const pending = run?.pending.get(request.correlationId);
-    if (!run || !pending) {
+    if (!run) {
       return { ok: false, code: "CLIENT_TOOL_CALL_NOT_FOUND" };
     }
-    if (request.inputDigest && request.inputDigest !== pending.inputDigest) {
-      return { ok: false, code: "APPROVAL_INPUT_DIGEST_MISMATCH" };
-    }
-    this.options.durableState?.decideToolApproval({
-      turnId: runId,
-      correlationId: request.correlationId,
-      approved: request.approved,
-      inputDigest: pending.inputDigest,
-      decidedBy,
-      reason: request.reason,
-    });
-    if (!request.approved) {
-      run.pending.delete(request.correlationId);
-      if (run.pending.size === 0) this.stopWatchdog(run);
-      pending.resolve({
-        correlationId: request.correlationId,
-        success: false,
-        error: request.reason || "Tool execution was denied by user approval.",
-        errorCode: "TOOL_APPROVAL_REQUIRED",
-      });
-      return { ok: true, status: "denied", inputDigest: pending.inputDigest };
-    }
-    pending.approvalGranted = true;
-    return { ok: true, status: "approved", inputDigest: pending.inputDigest };
+    return run.hostCoordinator.decideApproval(request, decidedBy);
   }
 
   answerUserQuestion(
@@ -967,23 +854,15 @@ export class RunManager {
   ): boolean {
     const run = this.runs.get(runId);
     if (!run) return false;
-    const pending =
-      run.pendingQuestions.get(request.requestId) ??
-      (run.pendingQuestions.size === 1
-        ? [...run.pendingQuestions.values()][0]
-        : undefined);
-    if (!pending) return false;
-    run.pendingQuestions.delete(pending.requestId);
-    const answers = Array.isArray(request.answers) ? request.answers : [];
-    this.emit(run, {
-      type: "user_question_answered",
-      at: Date.now(),
-      requestId: pending.requestId,
-      answers,
+    return run.questionCoordinator.answer(request, (requestId, answers) => {
+      this.emit(run, {
+        type: "user_question_answered",
+        at: Date.now(),
+        requestId,
+        answers,
+      });
+      if (run.status === "waiting_for_host") this.setStatus(run, "running");
     });
-    if (run.status === "waiting_for_host") this.setStatus(run, "running");
-    pending.resolve(answers);
-    return true;
   }
 
   reportHostProgress(
@@ -992,72 +871,23 @@ export class RunManager {
     summary: string,
   ): boolean {
     const run = this.runs.get(runId);
-    const pending = run?.pending.get(correlationId);
-    const trimmed = summary?.trim();
-    if (!run || !pending || !trimmed) return false;
-    pending.connectedMs = 0;
-    this.emit(run, {
-      type: "tool_progress",
-      at: Date.now(),
-      iteration: run.step,
-      call: { ...pending.call, target: "browser" },
-      summary: trimmed.slice(0, 500),
-    });
-    return true;
+    if (!run) return false;
+    return run.hostCoordinator.reportProgress(correlationId, summary);
+  }
+
+  completeHostActionDetailed(
+    runId: string,
+    result: HostToolResultRequest,
+  ): CompleteHostActionResult {
+    const run = this.runs.get(runId);
+    if (!run) {
+      return { ok: false, code: "CLIENT_TOOL_CALL_NOT_FOUND" };
+    }
+    return run.hostCoordinator.complete(result);
   }
 
   completeHostAction(runId: string, result: HostToolResultRequest): boolean {
-    const run = this.runs.get(runId);
-    const pending = run?.pending.get(result.correlationId);
-    if (!run || !pending) return false;
-    if (
-      this.options.enforceServerApprovals &&
-      pending.approvalRequired &&
-      !pending.approvalGranted &&
-      result.success
-    ) {
-      return false;
-    }
-
-    if (Array.isArray(result.activeTools)) {
-      assertRegisterableClientTools(result.activeTools);
-      for (const tool of result.activeTools) {
-        run.knownTools.set(tool.name, tool);
-      }
-    }
-
-    run.pending.delete(result.correlationId);
-    if (run.pending.size === 0) this.stopWatchdog(run);
-
-    const sanitizedResult: HostToolResultRequest = {
-      ...result,
-      output: boundJsonBytes(
-        result.output,
-        CAPABILITY_SECURITY_LIMITS_V1.maxToolOutputBytes,
-        (bytes) => ({
-          truncated: true,
-          message: `Tool output exceeded ${CAPABILITY_SECURITY_LIMITS_V1.maxToolOutputBytes} bytes (${bytes} bytes) and was truncated.`,
-        }),
-      ),
-      uiContext: result.uiContext
-        ? boundJsonBytes(
-            result.uiContext,
-            CAPABILITY_SECURITY_LIMITS_V1.maxObservedStateBytes,
-            () => ({
-              _truncated: true,
-              routePath: (result.uiContext as Record<string, unknown>)
-                .routePath,
-              sceneLevel: (result.uiContext as Record<string, unknown>)
-                .sceneLevel,
-            }),
-          )
-        : undefined,
-    };
-
-    if (sanitizedResult.uiContext) run.observed = sanitizedResult.uiContext;
-    if (run.status === "waiting_for_host") this.setStatus(run, "running");
-    pending.resolve(sanitizedResult);
-    return true;
+    return this.completeHostActionDetailed(runId, result).ok;
   }
 
   cancelRun(id: string): boolean {
@@ -1069,15 +899,8 @@ export class RunManager {
     } catch {
       // Agent may already be idle or tearing down.
     }
-    this.stopWatchdog(run);
-    for (const pending of run.pending.values()) {
-      pending.reject(new Error("Run cancelled"));
-    }
-    run.pending.clear();
-    for (const q of run.pendingQuestions.values()) {
-      q.reject(new Error("Run cancelled"));
-    }
-    run.pendingQuestions.clear();
+    run.hostCoordinator.cancelAll("Run cancelled");
+    run.questionCoordinator.cancelAll("Run cancelled");
     run.status = "cancelled";
     this.options.durableState?.finishTurn(run.id, "interrupted");
     return true;
@@ -1129,6 +952,7 @@ export class RunManager {
     let detachKnowledge: (() => void) | null = null;
     let detachTools: (() => void) | null = null;
     let detachInteraction: (() => void) | null = null;
+    let turnMarkedActive = false;
     const isEphemeral = !run.sessionId;
 
     try {
@@ -1168,6 +992,9 @@ export class RunManager {
         };
       });
 
+      runtime.beginTurn(sessionKey);
+      turnMarkedActive = true;
+
       if (run.controller.signal.aborted || isTerminalStatus(run.status)) {
         return;
       }
@@ -1189,7 +1016,9 @@ export class RunManager {
         [];
       assertRegisterableClientTools(initialActiveTools);
       for (const tool of initialActiveTools) {
-        run.knownTools.set(tool.name, tool);
+        if (!run.trustedTools.has(tool.name)) {
+          run.knownTools.set(tool.name, tool);
+        }
       }
 
       const allKnownTools = [...run.knownTools.values()];
@@ -1229,7 +1058,7 @@ export class RunManager {
         userPreferencesSummary,
       });
 
-      const bridge = this.hostBridge(run);
+      const bridge = run.hostCoordinator.createBridge();
       const runContext: RunContext = {
         request: run.request,
         runId: run.id,
@@ -1338,22 +1167,12 @@ export class RunManager {
           });
 
           const onAbort = () => {
-            for (const [corrId, p] of run.pending.entries()) {
-              if (p.call.id === callId) {
-                run.pending.delete(corrId);
-                p.reject(new Error("Tool call aborted"));
-              }
-            }
+            run.hostCoordinator.abortCallById(callId);
           };
           signal.addEventListener("abort", onAbort, { once: true });
 
           try {
             const response = await bridge.request(call);
-            if (Array.isArray(response.activeTools)) {
-              for (const t of response.activeTools) {
-                run.knownTools.set(t.name, t);
-              }
-            }
             this.emit(run, {
               type: "tool_result",
               at: Date.now(),
@@ -1441,32 +1260,25 @@ export class RunManager {
           });
         },
         onUserQuestionRequested: ({ requestId, questions, signal }) =>
-          new Promise<SpotlightUserQuestionAnswerEntry[]>((resolve, reject) => {
-            askedUserQuestion = true;
-            stepHadToolSinceLastText = true;
-            run.pendingQuestions.set(requestId, {
-              requestId,
-              questions,
-              resolve,
-              reject,
-            });
-            this.setStatus(
-              run,
-              "waiting_for_host",
-              "等待用户选择或补充参数。",
-            );
-            this.emit(run, {
-              type: "user_question_request",
-              at: Date.now(),
-              requestId,
-              questions,
-            });
-            const onAbort = () => {
-              if (run.pendingQuestions.delete(requestId)) {
-                reject(new Error("User question cancelled"));
-              }
-            };
-            signal?.addEventListener("abort", onAbort, { once: true });
+          run.questionCoordinator.request({
+            requestId,
+            questions,
+            signal,
+            onWaiting: () => {
+              askedUserQuestion = true;
+              stepHadToolSinceLastText = true;
+              this.setStatus(
+                run,
+                "waiting_for_host",
+                "等待用户选择或补充参数。",
+              );
+              this.emit(run, {
+                type: "user_question_request",
+                at: Date.now(),
+                requestId,
+                questions,
+              });
+            },
           }),
       });
 
@@ -1542,9 +1354,14 @@ export class RunManager {
       detachTools?.();
       detachInteraction?.();
       run.cancelAgent = null;
-      if (isEphemeral && this.runtimePromise) {
+      if (this.runtimePromise) {
         const rt = await this.runtimePromise.catch(() => null);
-        await rt?.releaseSession(sessionKey).catch(() => {});
+        if (turnMarkedActive) {
+          rt?.endTurn(sessionKey);
+        }
+        if (isEphemeral) {
+          await rt?.releaseSession(sessionKey).catch(() => {});
+        }
       }
     }
   }

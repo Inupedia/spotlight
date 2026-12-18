@@ -5,7 +5,7 @@
 <p align="center">
   <a href="./skills/spotlight-integrate/README.md"><strong>Integration Skill</strong></a>
   ·
-  <a href="./docs/client-tools.md">Client Tools</a>
+  <a href="./docs/client-tools.md">Client Tools &amp; L0–L3 Guide</a>
   ·
   <a href="./docs/resource-providers.md">Resource Providers</a>
   ·
@@ -16,294 +16,155 @@
 
 ## One entry point for the whole product
 
-Spotlight is inspired by the interaction model behind **Apple's Spotlight**: start with one universal entry point, express what you want, and let the system take you to the right thing.
+Spotlight is inspired by **Apple's Spotlight**: start with one universal entry point, express what you want in natural language, and let the system take you to the right page, insight, or capability.
 
-We think frontend products are moving in the same direction. Users should not have to learn where every feature, page, report, control, or workflow lives before they can get work done. A modern product should offer one intelligent command surface that can **search, navigate, explain, and act** across the capabilities already inside it.
+**Spotlight 1.0** turns existing frontend applications into Agent-ready products **without rebuilding your UI or scattering Agent wrappers across business files**. It combines:
 
-Spotlight turns that idea into a framework-agnostic agent runtime for existing frontend products. It does not ask you to rebuild the UI or create a second “agent version” of the product. Instead, it connects natural-language intent to real Router / Store / Service / SDK capabilities through typed Client Tools, dynamic Resource Providers, Skills, LangGraph, Knowledge, Memory, and recoverable Threads / Turns.
+- **Progressive L0–L3 Frontend SDK (`@inupedia/spotlight`)** — zero-business-diff route discovery (`L0`), safe Element Plus UI inspection & tab/filter controls (`L1`), centralized cross-file TypeScript capability bindings in `spotlight.config.ts` (`L2`), dynamic Resource Providers, and `useSpotlightReady` async/GIS/BIM render gates (`L3`).
+- **Headless DSH Agent Runtime (`@inupedia/spotlight-server`)** — powered by `@deepseek-ai/dsh` with native on-demand `search_tools`, interactive `ask_user_question` disambiguation, project knowledge/memory tools, SQLite session persistence with idle TTL/LRU management, trusted manifest anti-escalation, and fail-closed end-to-end tool approvals.
 
 <p align="center">
   <img src="./assets/readme/demo.gif" width="100%" alt="Spotlight recognizes a request to view a camera and opens the matching live video in the host product">
 </p>
 
-The GIF above is that idea in a real host product. A user asks, in natural language, to look at a specific camera. Spotlight recognizes the intent, selects the matching Skill / Client Tool, and opens the exact live video through the host's own player — not by clicking through the UI. The command surface is only the entry point; execution still goes through real product capabilities.
+> **The host product remains the single source of truth.** Router, Store, Service, GIS/BIM engines, media players, permissions, and business rules stay in your frontend application. Spotlight binds them cleanly and orchestrates multi-step intent safely.
 
-> **The host product remains the source of truth.** Router, Store, Service, SDK, GIS, media players, permissions, and business rules stay in the host application. Spotlight adds the capability layer, routing, runtime state, retrieval, and memory around them.
+## Progressive L0–L3 Zero-Invasion Integration
 
-Spotlight's architecture is **framework-agnostic**. This repository currently provides the most complete adapter and automated integration path for **Vue 3 + Vite**, but the Client Tool / Skill / Runtime model is designed to extend to other frontend stacks without forcing them to migrate to Vue.
+| Level | Integration Surface | Business Files Edited | Capabilities Unlocked |
+| --- | --- | --- | --- |
+| **L0** | `createSpotlight({ serverUrl, projectId, router })` | **0** (`main.ts` only) | Spotlight command shell, knowledge Q&A, static + post-login dynamic `router.addRoute` navigation |
+| **L1** | `adapters: [elementPlusAdapter()]` | **0** | Read `<el-table>` / dialogs, switch `<el-tabs>`, fill filter inputs; danger/submit buttons blocked by default |
+| **L2** | `spotlight.config.ts` (`defineSpotlightBindings`) + Resources | **0** | Build-time cross-file TS schema inference for existing Store/API functions + dynamic catalog search |
+| **GATED** | `confirm: true` on approved mutating bindings | **0** | Built-in interactive approval card + fail-closed client/server `inputDigest` verification |
+| **L3** | `useSpotlightReady()` + GIS/BIM/3D scene tools | Minimal (`1` hook) | Waits for Cesium / Three.js / async layer readiness before post-action `uiContext` snapshots |
 
-## Architecture
+## Quick Start (Vue 3 + Vite)
+
+### 1. Install
+
+```bash
+pnpm add @inupedia/spotlight
+```
+
+### 2. Enable Vite build-time inference (`vite.config.ts`)
+
+```ts
+import { defineConfig } from "vite";
+import vue from "@vitejs/plugin-vue";
+import { spotlightVitePlugin } from "@inupedia/spotlight/vite";
+
+const frontendBuildId = process.env.GIT_SHA ?? "local-dev";
+
+export default defineConfig({
+  plugins: [
+    vue(),
+    spotlightVitePlugin({
+      projectId: "my-product",
+      frontendBuildId,
+    }),
+  ],
+  define: {
+    "import.meta.env.VITE_BUILD_SHA": JSON.stringify(frontendBuildId),
+  },
+});
+```
+
+### 3. Bind existing functions centrally with zero business file edits (`spotlight.config.ts`)
+
+```ts
+import { defineSpotlightBindings } from "@inupedia/spotlight";
+import { queryProjectList, getProjectSummary, archiveProject } from "@/api/project";
+
+export default defineSpotlightBindings({
+  queryProjectList: {
+    description: "按关键词或状态查询项目列表",
+    handler: queryProjectList,
+  },
+  getProjectSummary: {
+    description: "读取项目进度与投资统计概览",
+    handler: getProjectSummary,
+  },
+  archiveProject: {
+    description: "归档指定项目",
+    handler: archiveProject,
+    confirm: true, // Enforces interactive approval + fail-closed server digest check
+  },
+});
+```
+
+### 4. Mount Spotlight (`src/main.ts`)
+
+```ts
+import { createApp } from "vue";
+import { createSpotlight, elementPlusAdapter } from "@inupedia/spotlight";
+import "@inupedia/spotlight/style.css";
+import "../spotlight.config";
+import App from "./App.vue";
+import router from "./router";
+
+createApp(App)
+  .use(router)
+  .use(
+    createSpotlight({
+      projectId: "my-product",
+      serverUrl: "/spotlight-api",
+      frontendBuildId: import.meta.env.VITE_BUILD_SHA,
+      router,
+      adapters: [elementPlusAdapter()],
+    }),
+  )
+  .mount("#app");
+```
+
+### 5. Scan & Audit Integration Cost via CLI
+
+```bash
+npx spotlight scan
+npx spotlight report --out INTEGRATION_REPORT.md
+```
+
+## Architecture & Security Boundaries
 
 <p align="center">
   <img src="./assets/readme/architecture.png" width="100%" alt="Spotlight architecture connecting user intent, the frontend product, typed Client Tools, and Spotlight Runtime">
 </p>
 
-The architecture deliberately keeps product execution and agent orchestration separate:
+1. **Capability Path over Fragile DOM Selectors** — Tools invoke real Store / Service / Router / GIS capabilities with strict JSON Schema validation.
+2. **Fail-Closed End-to-End Approvals** — Mutating tools (`confirm: true` / `requiresConfirmation: true`) require explicit user confirmation in the UI and cryptographic `inputDigest` validation on both client and server (`POST /v1/turns/:turnId/approvals`). Any network error, denial, or digest mismatch blocks execution (`0` host calls).
+3. **Trusted Manifest Anti-Escalation** — Build-pinned `spotlight-client-manifest.json` metadata prevents runtime `activeTools` payloads from downgrading risk levels or confirmation gates (`enforceTrustedManifest` optionally rejects unpinned dynamic tools).
+4. **Per-App `SpotlightScope` Isolation** — Multiple Vue apps or micro-frontends in one page isolate tools, context slices, and ready barriers (`isolateAutoDiscovered: true`).
+5. **Resumable Thread / Turn / SSE Lifecycle** — Monotonic SSE sequence IDs (`Last-Event-ID`), SQLite-backed DSH session persistence with automatic idle TTL/LRU eviction and transparent cold resume, and stable user-scoped long-term memory (`getMemorySubjectId`).
 
-| Your product owns                                              | Spotlight owns                                                                    |
-| -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| Stable Router / Store / Service / SDK capabilities             | Client Tool / Resource protocol and runtime invocation                            |
-| Dynamic entity search, aliases, live status and stable ids     | Deferred resource discovery and exact action routing                              |
-| Business-facing Skills that describe when tools should be used | Skill routing, Knowledge, Actions, and multi-step orchestration                   |
-| `projectId`, Server URL, and stable user identity              | Session state, long-term memory, Thread / Turn / Item lifecycle, and SSE recovery |
-| Existing permissions, state, and business constraints          | Runtime coordination, reconnect behavior, and execution boundaries                |
+## Automated Coding-Agent Integration (`spotlight-integrate`)
 
-Spotlight does not move business logic into the runtime. It creates a reliable execution layer **between user intent and real product capabilities**.
-
-## Why not a DOM agent?
-
-<p align="center">
-  <img src="./assets/readme/capability-vs-dom.png" width="100%" alt="Symmetric comparison between Spotlight's typed capability path and fragile DOM automation">
-</p>
-
-Spotlight follows the **capability path**, not the **pixel / selector path**.
-
-- **Stable** — layout and component changes do not automatically break the agent.
-- **Verifiable** — tools have explicit names, descriptions, and input/output contracts.
-- **Policy-aware** — reads, navigation, and sensitive writes can follow different execution rules.
-- **Maintainable** — the agent invokes real business capabilities instead of guessing through the DOM.
-
-When a product can expose a stable business capability, Spotlight can orchestrate it much more reliably than simulated browser clicks.
-
-## Fastest adoption path
-
-<p align="center">
-  <img src="./assets/readme/integration-flow.png" width="100%" alt="Five-stage Spotlight integration flow from an existing frontend product to Spotlight Runtime">
-</p>
-
-The preferred integration model is to let a Coding Agent understand the product you already have, discover stable actions and data flows, and generate a thin Spotlight layer instead of reimplementing business logic.
-
-This repository includes [`spotlight-integrate`](./skills/spotlight-integrate/README.md), a Skill Pack for that workflow.
-
-Copy the entire directory into your Coding Agent's skills folder:
+Copy [`skills/spotlight-integrate/`](./skills/spotlight-integrate/README.md) into your Coding Agent's skills directory (or run `bash skills/spotlight-integrate/prompt.sh --copy`) and ask:
 
 ```text
-skills/spotlight-integrate/
+Use spotlight-integrate. Agentize this app with Spotlight 1.0 following architecture.md and standard.md.
 ```
-
-Then run it inside the host frontend repository:
-
-```text
-Use spotlight-integrate.
-Agentize this app with Spotlight.
-Follow architecture.md and standard.md.
-```
-
-You can also flatten the complete Skill Pack into one prompt:
-
-```bash
-bash skills/spotlight-integrate/prompt.sh --copy
-```
-
-During integration, the project-specific details you typically need to confirm are:
-
-- `projectId`
-- Spotlight Server URL / API key
-- a stable user identity for Memory
-- sensitive actions that should be gated rather than exposed automatically
-
-> **Current implementation maturity:** automated integration is strongest for **Vue 3 + Vite** today. That is the current adapter implementation, not Spotlight's architectural boundary.
-
-## Current Vue adapter example
-
-The repository currently ships `@inupedia/spotlight-vue`, so Vue 3 + Vite projects can integrate with a very thin adapter layer. The example below demonstrates the current first-class adapter; it does **not** define Spotlight's product scope.
-
-### 1. Install
-
-```bash
-pnpm add @inupedia/spotlight-client @inupedia/spotlight-vue
-```
-
-### 2. Register an existing dynamic resource and action
-
-```ts
-// src/spotlight/tools.ts
-import { defineResourceProvider } from "@inupedia/spotlight-client";
-import { videoService } from "@/service/video";
-
-export const videoResources = defineResourceProvider({
-  namespace: "video",
-  description: "video monitoring channels",
-  search: ({ query, limit }) => videoService.search(query, limit),
-  get: (id) => videoService.getById(id),
-  actions: {
-    playFullscreen: {
-      toolName: "playVideoFullscreen",
-      description: "Play one named video in fullscreen.",
-      handler: (video) => videoService.playFullscreenById(video.id),
-    },
-  },
-});
-```
-
-The provider keeps large catalogs out of prompts and resolves names/aliases to stable ids at execution time. Vite projects can still derive ordinary Tool metadata from the **exported symbol name + JSDoc + TypeScript types**. Other JS/TS builds use explicit `defineTool` contracts without migrating to Vite.
-
-### 3. Register Spotlight
-
-```ts
-// src/main.ts
-import { createApp } from "vue";
-import { SpotlightVue } from "@inupedia/spotlight-vue";
-import App from "./App.vue";
-import spotlightConfig from "./spotlight/config";
-
-createApp(App).use(SpotlightVue, spotlightConfig).mount("#app");
-```
-
-For the complete Vite plugin, configuration, Skill loading, and environment-variable setup, see **[Client Tool / Skill Integration Guide](./docs/client-tools.md)**.
-
-## Runtime boundary
-
-<p align="center">
-  <img src="./assets/readme/runtime-boundary.png" width="100%" alt="Balanced responsibility boundary between the frontend host and Spotlight Runtime">
-</p>
-
-The frontend host executes real product actions. Spotlight coordinates intent, retrieval, state, and recovery.
-
-The host remains responsible for:
-
-- UI / components
-- Router / Store / Service execution
-- Client Tool execution
-- returning fresh `uiContext` after actions
-
-Spotlight Runtime remains responsible for:
-
-- Skills
-- LangGraph routing and planning
-- Thread / Turn / Item lifecycle and SSE coordination
-- Knowledge / RAG
-- Memory
-- model / provider integrations
-
-Generic server logic should not hard-code the semantics of a specific product. Product-specific meaning belongs in host Skills, Tool/Resource descriptions, schemas, and `uiContext`.
-
-## Safety boundaries
-
-`spotlight-integrate` does not expose every discovered function automatically. Candidate capabilities are classified first:
-
-| Class      | Meaning                                                                                                                      |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `DIRECT`   | A stable capability already exists and can be safely exposed as a Tool                                                       |
-| `REFACTOR` | The capability is real, but currently trapped inside component-local logic and should be extracted without changing behavior |
-| `GATED`    | A sensitive action such as delete, payment, transfer, or submit; it should not be auto-exposed                               |
-| `REJECT`   | A fabricated capability, arbitrary script / DOM executor, or another unsafe abstraction                                      |
-
-The goal is not to let the agent click everything. The goal is to expose **real, describable, verifiable business capabilities**.
-
-[`docs/design/capability-protocol-v2.md`](./docs/design/capability-protocol-v2.md) describes a further capability-tier and replay design, but that document is explicitly marked as a **deferred design** and should not be treated as shipped runtime behavior.
-
-## Thread / Turn / Item and reconnect
-
-A Spotlight conversation uses three stable primitives:
-
-- **Thread** — one resumable conversation.
-- **Turn** — one user request through completion, failure, or interruption.
-- **Item** — a typed unit such as Skill use, Tool call, knowledge search, reasoning summary, long-term-memory recall, or final message.
-
-The frontend never consumes LangGraph node names or routing phases. It receives
-`turn.started`, `item.started`, `item.updated`, `item.completed`,
-`turn.completed`, and `turn.failed`.
-
-A Spotlight **Turn** is not tied to one SSE connection.
-
-- Each event carries a sequence number.
-- Reconnects can continue from `Last-Event-ID` (or `?lastEventId=`) instead of re-running the whole turn.
-- A browser disconnect can move a run into `waiting_for_host` rather than failing it immediately.
-- When the host returns, unfinished browser-side work can continue.
-- Expired Turns return `410`, allowing clients to stop retrying.
-- After each tool execution, the browser can return fresh `uiContext`, so the next agent step sees the state **after** the action.
-
-This gives multi-step product execution much stronger recovery semantics than restarting the entire interaction after every connection failure.
-
-## Memory
-
-Spotlight separates two memory scopes.
-
-### Session memory
-
-Managed by the LangGraph Checkpointer and scoped by:
-
-- `projectId`
-- `sessionId`
-
-### Cross-session long-term memory
-
-Requires a **stable** `memorySubjectId` from the host product.
-
-If the host cannot provide a stable user identity, Spotlight should not silently fall back to a shared project-wide memory bucket. That would risk memory leakage across users.
-
-Long-term memory is written or deleted only when the user explicitly asks. It is
-recalled after routing as bounded context and never replaces routing, Knowledge,
-current evidence, Tool selection, authorization, or required Tool arguments.
-Spotlight does not automatically persist or semantically replay complete assistant
-answers.
 
 ## Packages
 
-| Package                        | Role                                                                                     |
-| ------------------------------ | ---------------------------------------------------------------------------------------- |
-| `@inupedia/spotlight-protocol` | Shared client / server protocol                                                          |
-| `@inupedia/spotlight-client`   | `defineClientTool`, App Client, Thread / Turn stream, and build-time tool manifest       |
-| `@inupedia/spotlight-vue`      | Current Vue adapter: plugin, command UI, Skill reporting, and browser execution pipeline |
-| `@inupedia/spotlight-memory`   | Optional legacy answer-cache primitives; not used by the Spotlight Server Agent lifecycle |
-| `@inupedia/spotlight-server`   | Deployable LangChain / LangGraph runtime                                                 |
+| Package | Role |
+| --- | --- |
+| `@inupedia/spotlight` | Unified L0–L3 frontend SDK (`.`, `./vue`, `./vite`, `./node`, `./protocol`, `./style.css`) + `spotlight` CLI (`scan` / `report`) |
+| `@inupedia/spotlight-client` | Framework-neutral Client Tool runtime, unified `turnDriver`, Vite AST/TS schema compiler, and Node static scanner |
+| `@inupedia/spotlight-vue` | Vue 3.4/3.5 UI shell, `createSpotlight`, `SpotlightScope`, `elementPlusAdapter`, `useSpotlightReady`, and Pinia 2/3 runtime |
+| `@inupedia/spotlight-protocol` | Shared v1 Thread / Turn / Item / Approval protocol & schemas |
+| `@inupedia/spotlight-server` | Deployable headless DSH Agent runtime (`ghcr.io/inupedia/spotlight-server:<version>`) |
+| `@inupedia/spotlight-memory` | Optional standalone memory primitives |
 
-See [`packages/README.md`](./packages/README.md) for the package-level overview.
+## Versioning & Development
 
-## Versioning and compatibility
-
-Check current releases from npm:
-
-```bash
-npm view @inupedia/spotlight-vue version
-npm view @inupedia/spotlight-server version
-```
-
-`@inupedia/spotlight-*` packages and:
-
-```text
-ghcr.io/inupedia/spotlight-server:<version>
-```
-
-should stay aligned to the same semver.
-
-Repository-level requirements:
-
-- **Node.js >= 22**
-- **pnpm >= 9**
-
-The current Vue package targets **Vue >= 3.5** and **Pinia >= 3**. That is an implementation maturity statement, not Spotlight's architectural boundary.
-
-## Development
+- **Node.js >= 22**, **pnpm >= 9**
+- Vue peer compatibility: **Vue `^3.4.0 || ^3.5.0`**, **Pinia `^2.1.0 || ^3.0.0`**, **Vite `^5.0.0 || ^6.0.0 || ^7.0.0`**
 
 ```bash
 pnpm install
-pnpm test
 pnpm build
-```
-
-Common checks:
-
-```bash
-pnpm typecheck
-pnpm smoke:packages
 pnpm test:ci
 ```
-
-The release flow is tag-driven. CI validates workspace versions, runs tests, publishes npm packages, and publishes the server image.
-
-Node-only capabilities must remain behind `/node` entry points and must not leak into browser-facing package entry points.
-
-## Further reading
-
-| Goal                                                        | Document                                                                           |
-| ----------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| Use a Coding Agent to agentize an existing frontend product | [`skills/spotlight-integrate/README.md`](./skills/spotlight-integrate/README.md)   |
-| Define Client Tools and Skills manually                     | [`docs/client-tools.md`](./docs/client-tools.md)                                   |
-| Deploy Spotlight Server and the Project Pack                | [`docs/server-deployment.md`](./docs/server-deployment.md)                         |
-| Review the deferred capability / replay design              | [`docs/design/capability-protocol-v2.md`](./docs/design/capability-protocol-v2.md) |
-| Explore package structure                                   | [`packages/README.md`](./packages/README.md)                                       |
 
 ---
 

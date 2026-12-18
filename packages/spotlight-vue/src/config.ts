@@ -10,9 +10,16 @@ import type {
   SpotlightResourceProvider,
 } from "@inupedia/spotlight-client";
 import type { SpotlightUiPrompts } from "./remote/meta.js";
+import type { SpotlightScope } from "./runtime/dynamicScope.js";
 import type { ToolResult } from "./types/toolResult.js";
 
 export type SpotlightConfig = SpotlightClientConfig & {
+  /** Optional explicit runtime scope for multi-instance isolation. */
+  scope?: SpotlightScope;
+  /** When true, do not inherit global static `@spotlight` tools into this instance. */
+  isolateAutoDiscovered?: boolean;
+  /** Max time (ms) to wait for `useSpotlightReady` barriers after navigation/tool calls. Defaults to 5000ms. */
+  pageReadyTimeoutMs?: number;
   /** Browser tools registered with defineClientTool(). */
   tools?: ClientTool[] | (() => ClientTool[]);
   /** Large dynamic business catalogs exposed through generated Resource Tools. */

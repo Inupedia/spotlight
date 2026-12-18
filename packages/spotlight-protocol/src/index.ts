@@ -333,6 +333,12 @@ export interface SpotlightToolApprovalRequest {
   reason?: string;
 }
 
+export interface SpotlightToolApprovalResponse {
+  ok: true;
+  status: "approved" | "denied";
+  inputDigest: string;
+}
+
 /**
  * A run is not bound to the connection that created it. `waiting_for_host` means
  * the browser went away mid-call; the run stays alive so a reconnect can resume it.
