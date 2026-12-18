@@ -1656,10 +1656,15 @@ function emitUseSpotlightResourceDescriptors(
   }
 }
 
+export interface DescriptorEmitInfo {
+  autoGlobal?: boolean;
+  hasRuntimeGuard?: boolean;
+}
+
 export function transformSpotlightClientTools(
   code: string,
   id: string,
-  onDescriptor?: (descriptor: BuildDescriptor) => void,
+  onDescriptor?: (descriptor: BuildDescriptor, info?: DescriptorEmitInfo) => void,
   options?: { aliases?: Record<string, string>; runtimeImportSource?: string },
 ) {
   const cleanId = id.split("?", 1)[0]!;
@@ -1760,7 +1765,7 @@ export function transformSpotlightClientTools(
       riskLevel,
       requiresConfirmation: doc.confirm,
     });
-    onDescriptor?.(descriptor);
+    onDescriptor?.(descriptor, { autoGlobal: true, hasRuntimeGuard: false });
     needsRuntimeHelpers = true;
     appendedRegistrations.push(
       `__spotlightAutoReg(__spotlightDefineTool({` +
@@ -1985,6 +1990,10 @@ export function transformSpotlightClientTools(
             confirm,
             tier: effectiveTier,
           });
+          const hasRuntimeGuard = Boolean(
+            objectProperty(inlineObj, "when") ||
+              objectProperty(inlineObj, "ensure"),
+          );
           onDescriptor?.(
             withTier({
               name: toolName,
@@ -1998,6 +2007,10 @@ export function transformSpotlightClientTools(
               riskLevel: confirm ? "high" : "low",
               requiresConfirmation: confirm,
             }),
+            {
+              autoGlobal: !isScopedUse,
+              hasRuntimeGuard,
+            },
           );
           continue;
         }
@@ -2039,7 +2052,10 @@ export function transformSpotlightClientTools(
           riskLevel,
           requiresConfirmation: doc.confirm,
         });
-        onDescriptor?.(descriptor);
+        onDescriptor?.(descriptor, {
+          autoGlobal: !isScopedUse,
+          hasRuntimeGuard: false,
+        });
         needsRuntimeHelpers = true;
         const replacementToolExpr =
           `__spotlightDefineTool({` +
@@ -2437,22 +2453,42 @@ export function spotlightClientTools(
         } catch {
           continue;
         }
-        const extracted: BuildDescriptor[] = [];
+        const extracted: Array<{
+          desc: BuildDescriptor;
+          autoGlobal: boolean;
+          hasRuntimeGuard: boolean;
+        }> = [];
         transformSpotlightClientTools(
           source,
           file,
-          (desc) => {
-            extracted.push(desc);
+          (desc, info) => {
+            extracted.push({
+              desc,
+              autoGlobal: info?.autoGlobal === true,
+              hasRuntimeGuard: info?.hasRuntimeGuard === true,
+            });
           },
           { aliases: options.aliases },
         );
+        for (const item of extracted) {
+          manualDescriptorNames.add(item.desc.name);
+          descriptors.set(item.desc.name, item.desc);
+        }
+        const globalItems = extracted.filter((x) => x.autoGlobal);
         if (extracted.length === 0) {
           lines.push(`import ${JSON.stringify(file)};`);
           continue;
         }
-        for (const desc of extracted) {
-          manualDescriptorNames.add(desc.name);
-          descriptors.set(desc.name, desc);
+        if (globalItems.length === 0) {
+          // File only contains scoped `useSpotlight` / `useSpotlightResource` composables;
+          // descriptors are recorded for manifest pinning, while runtime registration happens on mount!
+          continue;
+        }
+        if (globalItems.some((x) => x.hasRuntimeGuard)) {
+          lines.push(`import ${JSON.stringify(file)};`);
+          continue;
+        }
+        for (const { desc } of globalItems) {
           lines.push(
             `registerLazyAutoDiscoveredTool(${JSON.stringify(desc)}, async (input, ctx) => { await import(${JSON.stringify(file)}); return invokeRegisteredAutoDiscoveredTool(${JSON.stringify(desc.name)}, input, ctx); }, { priority: "manual" });`,
           );

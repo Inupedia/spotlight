@@ -311,6 +311,28 @@ export function elementPlusAdapter(
       };
       const getScopedRoot = () =>
         resolveRoot(scopedOptions.rootSelector, scopedOptions.rootElement);
+      const isElementPlusPresent = (): boolean => {
+        const vueApp = app as unknown as {
+          component?: (name: string) => unknown;
+        } | null;
+        if (
+          vueApp?.component?.("ElButton") ||
+          vueApp?.component?.("ElTable") ||
+          vueApp?.component?.("ElTabs")
+        ) {
+          return true;
+        }
+        const root = getScopedRoot();
+        return Boolean(
+          root?.querySelector?.(
+            ".el-table, .el-tabs, .el-dialog, .el-drawer, .el-form-item, .el-button",
+          ),
+        );
+      };
+      const presenceGuard =
+        options.onlyWhenPresent === true
+          ? { when: () => isElementPlusPresent() }
+          : {};
 
       const disposeContext = scope.registerContextSlice("elementPlus", () => {
         const snap = inspectElementPlusDom(scopedOptions);
@@ -341,6 +363,7 @@ export function elementPlusAdapter(
           replayPolicy: "safe",
           riskLevel: "low",
           deferLoading: true,
+          ...presenceGuard,
           schema: {
             input: {
               type: "object",
@@ -358,6 +381,7 @@ export function elementPlusAdapter(
           replayPolicy: "safe",
           riskLevel: "low",
           deferLoading: true,
+          ...presenceGuard,
           schema: {
             input: {
               type: "object",
@@ -436,6 +460,7 @@ export function elementPlusAdapter(
           replayPolicy: "safe",
           riskLevel: "low",
           deferLoading: true,
+          ...presenceGuard,
           schema: {
             input: {
               type: "object",
@@ -493,6 +518,7 @@ export function elementPlusAdapter(
             replayPolicy: "safe",
             riskLevel: "low",
             deferLoading: true,
+            ...presenceGuard,
             schema: {
               input: {
                 type: "object",
@@ -621,6 +647,7 @@ export function elementPlusAdapter(
             replayPolicy: "safe",
             riskLevel: "low",
             deferLoading: true,
+            ...presenceGuard,
             schema: {
               input: {
                 type: "object",
@@ -766,6 +793,7 @@ export function elementPlusAdapter(
             riskLevel: confirm ? "high" : "low",
             requiresConfirmation: confirm,
             deferLoading: true,
+            ...presenceGuard,
             schema: {
               input: {
                 type: "object",
