@@ -79,7 +79,7 @@ export interface SpotlightInitializeResponse {
   serverInfo: {
     name: "@inupedia/spotlight-server";
     version: string;
-    runtime: "langchain-langgraph";
+    runtime: "dsh" | "langchain-langgraph";
   };
   projectId: string;
   acceptedManifestDigest: string;
@@ -92,6 +92,9 @@ export interface SpotlightInitializeResponse {
     streamingDeltas?: true;
     toolProgress?: true;
     serverApprovals?: true;
+    dynamicTools?: true;
+    userQuestions?: true;
+    actionCards?: true;
   };
   tools: SpotlightToolRuntimeState[];
   skills: SpotlightSkillRuntimeState[];
@@ -239,6 +242,47 @@ export interface SpotlightErrorItem extends SpotlightItemBase {
   code?: string;
 }
 
+export interface SpotlightUserQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface SpotlightUserQuestionPrompt {
+  id: string;
+  header?: string;
+  question: string;
+  detail?: string;
+  multiSelect?: boolean;
+  options?: SpotlightUserQuestionOption[];
+}
+
+export interface SpotlightUserQuestionAnswerEntry {
+  id: string;
+  selected?: string[];
+  customText?: string;
+}
+
+export interface SpotlightUserQuestionItem extends SpotlightItemBase {
+  type: "user_question";
+  requestId: string;
+  questions: SpotlightUserQuestionPrompt[];
+  answers?: SpotlightUserQuestionAnswerEntry[];
+}
+
+export interface SpotlightActionCardAction {
+  label: string;
+  prompt?: string;
+  tool?: string;
+  arguments?: Record<string, unknown>;
+}
+
+export interface SpotlightActionCardItem extends SpotlightItemBase {
+  type: "action_card";
+  title: string;
+  description?: string;
+  actions: SpotlightActionCardAction[];
+}
+
 export type SpotlightItem =
   | SpotlightReasoningItem
   | SpotlightSkillUseItem
@@ -247,6 +291,8 @@ export type SpotlightItem =
   | SpotlightMemoryItem
   | SpotlightAgentMessageItem
   | SpotlightVoiceSentenceItem
+  | SpotlightUserQuestionItem
+  | SpotlightActionCardItem
   | SpotlightErrorItem;
 
 interface SpotlightEventBase {
@@ -304,6 +350,8 @@ export function defaultSpotlightClientCapabilities(): SpotlightClientCapabilitie
       "memory",
       "agent_message",
       "voice_sentence",
+      "user_question",
+      "action_card",
       "error",
     ],
     toolResultSubmission: true,

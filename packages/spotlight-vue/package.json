@@ -1,6 +1,6 @@
 {
   "name": "@inupedia/spotlight-vue",
-  "version": "0.9.18",
+  "version": "1.0.0-rc.1",
   "description": "Thin Vue runtime for Inupedia Spotlight Client Tools",
   "type": "module",
   "license": "MIT",
@@ -74,7 +74,8 @@
       "types": "./dist/components/SpotlightThinking.vue.d.ts",
       "import": "./dist/components/SpotlightThinking.vue.js"
     },
-    "./styles/spotlight-vue.css": "./dist/assets/spotlight-vue.css"
+    "./styles/spotlight-vue.css": "./dist/assets/spotlight-vue.css",
+    "./style.css": "./dist/assets/spotlight-vue.css"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

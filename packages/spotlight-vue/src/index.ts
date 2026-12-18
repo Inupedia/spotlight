@@ -1,4 +1,23 @@
 export {
+  createSpotlight,
+  type CreateSpotlightOptions,
+  type SpotlightRouterLike,
+} from "./createSpotlight.js";
+export {
+  useSpotlight,
+  type UseSpotlightOptions,
+} from "./composables/useSpotlight.js";
+export {
+  useSpotlightResource,
+  type UseSpotlightResourceAction,
+  type UseSpotlightResourceOptions,
+} from "./composables/useSpotlightResource.js";
+export { useSpotlightContext } from "./composables/useSpotlightContext.js";
+export {
+  vSpotlight,
+  type VSpotlightBindingValue,
+} from "./directives/vSpotlight.js";
+export {
   defineSpotlightConfig,
   SPOTLIGHT_CONFIG_KEY,
   type SpotlightConfig,
@@ -38,6 +57,8 @@ export {
   type IntentWithReason,
   type SubIntentConfig,
   type SpotlightSkillPermissionRequest,
+  type SpotlightPendingUserQuestion,
+  type SpotlightActionCardDisplay,
 } from "./store/spotlightStore.js";
 
 export {

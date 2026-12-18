@@ -16,6 +16,7 @@ import type {
   SpotlightTurn,
   SpotlightTurnEvent,
   SpotlightTurnStartRequest,
+  SpotlightUserQuestionAnswerRequest,
 } from "@inupedia/spotlight-protocol";
 import {
   SPOTLIGHT_APP_PROTOCOL_V1,
@@ -23,7 +24,7 @@ import {
 } from "@inupedia/spotlight-protocol";
 import type { ProjectPack, RunAuthContext } from "./contracts.js";
 import type { RunManager } from "./runManager.js";
-import type { SpotlightModelCatalogEntry } from "./model.js";
+import type { SpotlightModelCatalogEntry } from "./dsh/openaiCompatAdapter.js";
 import { SpotlightLifecycleProjector } from "./lifecycleAdapter.js";
 import { SpotlightDurableState } from "./durableState.js";
 import type { SpotlightServerRunEvent } from "./runManager.js";
@@ -150,7 +151,7 @@ function initializeResponse(
     serverInfo: {
       name: "@inupedia/spotlight-server",
       version: SPOTLIGHT_SERVER_VERSION,
-      runtime: "langchain-langgraph",
+      runtime: "dsh",
     },
     projectId: options.projectId,
     acceptedManifestDigest: request.toolManifest.manifestDigest,
@@ -163,6 +164,9 @@ function initializeResponse(
       streamingDeltas: true,
       toolProgress: true,
       serverApprovals: true,
+      dynamicTools: true,
+      userQuestions: true,
+      actionCards: true,
     },
     tools,
     skills,
@@ -268,7 +272,7 @@ export async function buildServer(options: BuildServerOptions) {
     ok: true,
     service: "@inupedia/spotlight-server",
     version: SPOTLIGHT_SERVER_VERSION,
-    runtime: "langchain-langgraph",
+    runtime: "dsh",
     projectId: options.projectId,
   }));
 
@@ -927,6 +931,9 @@ export async function buildServer(options: BuildServerOptions) {
       const manifestTools = resolvedBody.clientToolManifest?.tools ?? [];
       try {
         assertRegisterableClientTools(manifestTools);
+        if (Array.isArray(resolvedBody.activeTools)) {
+          assertRegisterableClientTools(resolvedBody.activeTools);
+        }
       } catch (error) {
         if (!(error instanceof UnsupportedToolTierError)) throw error;
         return reply.status(400).send({
@@ -1056,12 +1063,44 @@ export async function buildServer(options: BuildServerOptions) {
 
   app.post<{ Params: { turnId: string }; Body: HostToolResultRequest }>(
     "/v1/turns/:turnId/tool-results",
-    async (request, reply) =>
-      options.runManager.completeHostAction(request.params.turnId, request.body)
-        ? { ok: true }
-        : reply
-            .status(404)
-            .send({ error: { code: "CLIENT_TOOL_CALL_NOT_FOUND" } }),
+    async (request, reply) => {
+      try {
+        return options.runManager.completeHostAction(
+          request.params.turnId,
+          request.body,
+        )
+          ? { ok: true }
+          : reply
+              .status(404)
+              .send({ error: { code: "CLIENT_TOOL_CALL_NOT_FOUND" } });
+      } catch (error) {
+        if (error instanceof UnsupportedToolTierError) {
+          return reply.status(400).send({
+            error: {
+              code: "TOOL_TIER_UNSUPPORTED",
+              message: error.message,
+              retryable: false,
+              details: { tools: error.tools },
+            },
+          });
+        }
+        throw error;
+      }
+    },
+  );
+
+  app.post<{
+    Params: { turnId: string };
+    Body: SpotlightUserQuestionAnswerRequest;
+  }>("/v1/turns/:turnId/questions", async (request, reply) =>
+    options.runManager.answerUserQuestion(
+      request.params.turnId,
+      request.body ?? { requestId: "", answers: [] },
+    )
+      ? { ok: true }
+      : reply.status(404).send({
+          error: { code: "USER_QUESTION_NOT_FOUND" },
+        }),
   );
 
   app.post<{ Params: { turnId: string }; Body: HostToolProgressRequest }>(

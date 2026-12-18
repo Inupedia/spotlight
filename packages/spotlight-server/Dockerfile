@@ -6,6 +6,7 @@ COPY packages/spotlight-memory/package.json ./packages/spotlight-memory/package.
 COPY packages/spotlight-protocol/package.json ./packages/spotlight-protocol/package.json
 COPY packages/spotlight-server/package.json ./packages/spotlight-server/package.json
 COPY packages/spotlight-vue/package.json ./packages/spotlight-vue/package.json
+COPY packages/spotlight/package.json ./packages/spotlight/package.json
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store corepack enable && pnpm config set store-dir /pnpm/store && pnpm install --frozen-lockfile
 COPY packages ./packages
 RUN pnpm --filter @inupedia/spotlight-protocol build && pnpm --filter @inupedia/spotlight-memory build && pnpm --filter @inupedia/spotlight-server build

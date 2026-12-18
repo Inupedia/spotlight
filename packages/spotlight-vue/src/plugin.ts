@@ -4,6 +4,7 @@ import {
   createClientToolRegistry,
   createSpotlightAppClient,
   createSpotlightHttp,
+  onAutoDiscoveredTool,
   type ClientTool,
   type SpotlightAppClient,
   type SpotlightHttp,
@@ -14,11 +15,17 @@ import {
   type SpotlightConfig,
   type SpotlightVuePluginOptions,
 } from "./config.js";
+import { vSpotlight } from "./directives/vSpotlight.js";
 import {
   mountSpotlightShell,
   unmountSpotlightShellForTests,
 } from "./mountShell.js";
-import type { SpotlightAvatarConfig } from "./avatar/config.js";
+import {
+  collectAllActiveTools,
+  getDynamicSkills,
+  onDynamicToolsChanged,
+  resetDynamicScopeForTests,
+} from "./runtime/dynamicScope.js";
 
 export const SPOTLIGHT_HTTP_KEY: InjectionKey<SpotlightHttp> =
   Symbol("spotlight-http");
@@ -34,11 +41,51 @@ let installedConfig: SpotlightConfig | null = null;
 let installedHttp: SpotlightHttp | null = null;
 let installedClientTools: SpotlightClientToolRegistry | null = null;
 let installedAppClient: SpotlightAppClient | null = null;
+let disposeAutoSync: (() => void) | null = null;
+let disposeDynamicSync: (() => void) | null = null;
+
+export function resolveConfiguredStaticTools(
+  config: SpotlightConfig,
+): ClientTool<any, any>[] {
+  const direct =
+    typeof config.tools === "function" ? config.tools() : (config.tools ?? []);
+  const resources =
+    typeof config.resources === "function"
+      ? config.resources()
+      : (config.resources ?? []);
+  return [
+    ...direct,
+    ...resources.flatMap((resource) => resource.tools),
+  ] as ClientTool<any, any>[];
+}
+
+function syncClientToolRegistry(): SpotlightClientToolRegistry {
+  const config = getSpotlightConfig();
+  const allTools = collectAllActiveTools(resolveConfiguredStaticTools(config));
+  if (!installedClientTools) {
+    installedClientTools = createClientToolRegistry(allTools);
+    return installedClientTools;
+  }
+  const activeNames = new Set<string>();
+  for (const tool of allTools) {
+    installedClientTools.register(tool, { replace: true });
+    activeNames.add(tool.name);
+  }
+  const nextNames = new Set(
+    createClientToolRegistry(allTools).descriptors.map((d) => d.name),
+  );
+  for (const desc of [...installedClientTools.descriptors]) {
+    if (!nextNames.has(desc.name)) {
+      installedClientTools.unregister(desc.name);
+    }
+  }
+  return installedClientTools;
+}
 
 export function getSpotlightConfig(): SpotlightConfig {
   if (!installedConfig) {
     throw new Error(
-      "Spotlight is not installed. Call app.use(SpotlightVue, { config }) in main.ts",
+      "Spotlight is not installed. Call app.use(createSpotlight({ ... })) in main.ts",
     );
   }
   return installedConfig;
@@ -54,17 +101,7 @@ export function getSpotlightHttp(): SpotlightHttp {
 
 export function getSpotlightClientTools(): SpotlightClientToolRegistry {
   if (!installedClientTools) {
-    const config = getSpotlightConfig();
-    const tools = [
-      ...(typeof config.tools === "function"
-        ? config.tools()
-        : (config.tools ?? [])),
-      ...(typeof config.resources === "function"
-        ? config.resources()
-        : (config.resources ?? [])
-      ).flatMap((resource) => resource.tools),
-    ];
-    installedClientTools = createClientToolRegistry(tools as ClientTool[]);
+    return syncClientToolRegistry();
   }
   return installedClientTools;
 }
@@ -72,7 +109,7 @@ export function getSpotlightClientTools(): SpotlightClientToolRegistry {
 export function getSpotlightAppClient(): SpotlightAppClient {
   if (!installedAppClient) {
     throw new Error(
-      "Spotlight App Client is not initialized. Call app.use(SpotlightVue, { config })",
+      "Spotlight App Client is not initialized. Call app.use(createSpotlight({ ... }))",
     );
   }
   return installedAppClient;
@@ -81,6 +118,11 @@ export function getSpotlightAppClient(): SpotlightAppClient {
 /** Reset singletons (tests / HMR). */
 export function resetSpotlightRuntimeForTests(): void {
   unmountSpotlightShellForTests();
+  disposeAutoSync?.();
+  disposeAutoSync = null;
+  disposeDynamicSync?.();
+  disposeDynamicSync = null;
+  resetDynamicScopeForTests();
   installedConfig = null;
   installedHttp = null;
   installedClientTools = null;
@@ -90,29 +132,25 @@ export function resetSpotlightRuntimeForTests(): void {
 export const SpotlightVue = {
   install(appValue: unknown, options: SpotlightVuePluginOptions): void {
     const app = appValue as App;
+    app.directive("spotlight", vSpotlight);
+
     const config = defineSpotlightConfig(
       "config" in options && options.config ? options.config : options,
     );
-    const directTools =
-      typeof config.tools === "function"
-        ? config.tools()
-        : (config.tools ?? []);
-    const resolvedResources =
-      typeof config.resources === "function"
-        ? config.resources()
-        : (config.resources ?? []);
-    const resolvedTools = [
-      ...directTools,
-      ...resolvedResources.flatMap((resource) => resource.tools),
-    ];
-    if (!Array.isArray(resolvedTools) || resolvedTools.length === 0) {
-      throw new Error(
-        "Spotlight config: at least one client tool is required after tools() resolves",
-      );
-    }
     installedConfig = config;
     installedHttp = createSpotlightHttp(config);
-    installedClientTools = createClientToolRegistry(resolvedTools);
+    installedClientTools = null;
+    installedClientTools = syncClientToolRegistry();
+
+    disposeAutoSync?.();
+    disposeDynamicSync?.();
+    disposeAutoSync = onAutoDiscoveredTool(() => {
+      if (installedConfig) syncClientToolRegistry();
+    });
+    disposeDynamicSync = onDynamicToolsChanged(() => {
+      if (installedConfig) syncClientToolRegistry();
+    });
+
     const frontendBuildId = config.frontendBuildId?.trim() || "development";
     installedAppClient = createSpotlightAppClient({
       serverUrl: config.serverUrl,
@@ -122,15 +160,19 @@ export const SpotlightVue = {
       clientInfo: {
         name: "spotlight-vue",
         title: "Spotlight Vue",
-        version: "0.9.0",
+        version: "1.0.0-rc.1",
       },
       toolManifest: () =>
         createClientToolManifest({
           projectId: config.projectId,
           frontendBuildId,
-          tools: resolvedTools,
+          tools: collectAllActiveTools(resolveConfiguredStaticTools(config)),
         }),
       skills: () => {
+        const resolvedResources =
+          typeof config.resources === "function"
+            ? config.resources()
+            : (config.resources ?? []);
         const skills =
           config.getSkillsForRun?.() ??
           (typeof config.skills === "function"
@@ -142,6 +184,7 @@ export const SpotlightVue = {
           ...resolvedResources.flatMap((resource) =>
             resource.skill ? [resource.skill] : [],
           ),
+          ...getDynamicSkills(),
         ];
       },
     });
@@ -164,5 +207,4 @@ export {
   SPOTLIGHT_CONFIG_KEY,
   type SpotlightConfig,
   type SpotlightVuePluginOptions,
-  type SpotlightAvatarConfig,
 };

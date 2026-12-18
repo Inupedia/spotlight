@@ -1027,6 +1027,111 @@
   padding: 12px 14px 14px;
 }
 
+.thinking-bar-question-card,
+.thinking-bar-action-cards {
+  margin: 8px 12px 12px;
+  padding: 12px 14px;
+  border: 1px solid rgba(14, 165, 233, 0.28);
+  border-radius: var(--tb-radius-md);
+  background: rgba(240, 249, 255, 0.85);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.thinking-bar-question-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.thinking-bar-question-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tb-text-primary);
+}
+
+.thinking-bar-question-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.14);
+  color: #0369a1;
+  font-size: 11px;
+}
+
+.thinking-bar-question-detail,
+.thinking-bar-action-card-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--tb-text-secondary);
+}
+
+.thinking-bar-question-options,
+.thinking-bar-action-card-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.thinking-bar-question-option,
+.thinking-bar-action-card-btn {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 12px;
+  border: 1px solid rgba(14, 165, 233, 0.35);
+  border-radius: 10px;
+  background: #ffffff;
+  color: var(--tb-text-primary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.thinking-bar-question-option:hover,
+.thinking-bar-question-option.active,
+.thinking-bar-action-card-btn:hover {
+  border-color: #0284c7;
+  background: rgba(224, 242, 254, 0.9);
+  color: #0369a1;
+}
+
+.thinking-bar-question-option-desc {
+  font-size: 11px;
+  color: var(--tb-text-muted);
+}
+
+.thinking-bar-question-custom {
+  display: flex;
+  gap: 8px;
+}
+
+.thinking-bar-question-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--tb-border);
+  border-radius: 8px;
+  background: #ffffff;
+  font-size: 12.5px;
+  color: var(--tb-text-primary);
+}
+
+.thinking-bar-question-submit {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: #0284c7;
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
 @media (max-width: 768px) {
   .thinking-bar--centered {
     width: calc(100vw - 24px);

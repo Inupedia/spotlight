@@ -14,6 +14,10 @@
       :centered="thinkingCentered"
       :memory-replay="store.lastMemoryReplay"
       :memory-decision="store.lastMemoryDecision"
+      :pending-question="store.pendingUserQuestion"
+      :action-cards="store.actionCards"
+      @answer-question="store.submitPendingUserQuestion"
+      @select-action="store.triggerActionCard"
       @force-refresh="store.forceRefreshLastAnswer"
       @close="store.closeThinking"
     />

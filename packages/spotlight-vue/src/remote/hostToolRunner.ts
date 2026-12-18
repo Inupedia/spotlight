@@ -4,7 +4,12 @@ import type {
   HostToolExecutionResult,
   RemoteHostToolCall,
 } from "@inupedia/spotlight-protocol";
-import { getSpotlightClientTools, getSpotlightConfig } from "../plugin.js";
+import {
+  getSpotlightClientTools,
+  getSpotlightConfig,
+  resolveConfiguredStaticTools,
+} from "../plugin.js";
+import { collectAllActiveTools } from "../runtime/dynamicScope.js";
 import type { HandlerApi } from "../store/pipeline/types.js";
 import type { ToolResult } from "../types/toolResult.js";
 
@@ -20,16 +25,7 @@ export async function ensureHostToolsManifest(signal?: AbortSignal) {
     config.frontendBuildId?.trim() ||
     env?.VITE_BUILD_SHA?.trim() ||
     "development";
-  const resources =
-    typeof config.resources === "function"
-      ? config.resources()
-      : (config.resources ?? []);
-  const tools = [
-    ...(typeof config.tools === "function"
-      ? config.tools()
-      : (config.tools ?? [])),
-    ...resources.flatMap((resource) => resource.tools),
-  ];
+  const tools = collectAllActiveTools(resolveConfiguredStaticTools(config));
   const manifest = await createClientToolManifest({
     projectId: config.projectId,
     frontendBuildId,
@@ -40,9 +36,9 @@ export async function ensureHostToolsManifest(signal?: AbortSignal) {
 
 export async function executeRemoteHostTool(
   call: RemoteToolCall,
-  api: HandlerApi,
+  _api: HandlerApi,
   options: {
-    allowedHostNames: Set<string>;
+    allowedHostNames?: Set<string>;
     hostEffect?: HostToolEffect;
     onProgress?: (summary: string) => void;
     signal?: AbortSignal;
@@ -50,7 +46,7 @@ export async function executeRemoteHostTool(
 ): Promise<ToolResult<unknown>> {
   const registry = getSpotlightClientTools();
 
-  if (!options.allowedHostNames.has(call.name) || !registry.has(call.name)) {
+  if (!registry.has(call.name)) {
     return {
       success: false,
       error: `Client tool is not registered: ${call.name}`,

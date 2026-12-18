@@ -14,6 +14,9 @@ import {
   type SpotlightTurn,
   type SpotlightTurnEvent,
   type SpotlightTurnStartRequest,
+  type SpotlightUserQuestionAnswerEntry,
+  type SpotlightUserQuestionAnswerRequest,
+  type SpotlightUserQuestionItem,
 } from "@inupedia/spotlight-protocol";
 import {
   createSpotlightHttp,
@@ -52,12 +55,17 @@ export interface SpotlightAppClientOptions extends SpotlightClientConfig {
     error?: string;
     trace?: HostToolResultRequest["trace"];
     uiContext?: HostToolResultRequest["uiContext"];
+    activeTools?: HostToolResultRequest["activeTools"];
   }>;
   approveTool?: (request: {
     turnId: string;
     item: Extract<SpotlightItem, { type: "tool_call" }>;
     reason?: string;
   }) => boolean | Promise<boolean>;
+  answerQuestion?: (request: {
+    turnId: string;
+    item: SpotlightUserQuestionItem;
+  }) => Promise<SpotlightUserQuestionAnswerEntry[]>;
   clientInfo?: {
     name?: string;
     title?: string;
@@ -184,8 +192,6 @@ export class SpotlightAppClient {
     if (this.options.toolManifest)
       return asyncValueOf(this.options.toolManifest);
     const tools = this.resolveTools();
-    if (tools.length === 0)
-      throw new Error("Spotlight requires tools, resources or toolManifest");
     this.toolRegistry = createClientToolRegistry(tools);
     return createClientToolManifest({
       projectId: this.options.projectId,
@@ -454,6 +460,25 @@ export class SpotlightAppClient {
             },
             signal,
           );
+        } else if (
+          event.item.type === "user_question" &&
+          event.item.status === "waiting_for_client" &&
+          this.options.answerQuestion &&
+          !submitted.has(`question:${event.item.requestId}`)
+        ) {
+          submitted.add(`question:${event.item.requestId}`);
+          const answers = await this.options.answerQuestion({
+            turnId: turn.id,
+            item: event.item,
+          });
+          await this.submitUserQuestionAnswer(
+            turn.id,
+            {
+              requestId: event.item.requestId,
+              answers,
+            },
+            signal,
+          );
         }
       } else if (event.type === "turn.failed") {
         throw new Error(event.error.message);
@@ -567,6 +592,18 @@ export class SpotlightAppClient {
     return this.http.postJson(
       `/v1/turns/${encodeURIComponent(turnId)}/approvals`,
       approval,
+      signal,
+    );
+  }
+
+  submitUserQuestionAnswer(
+    turnId: string,
+    answer: SpotlightUserQuestionAnswerRequest,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true }> {
+    return this.http.postJson(
+      `/v1/turns/${encodeURIComponent(turnId)}/questions`,
+      answer,
       signal,
     );
   }

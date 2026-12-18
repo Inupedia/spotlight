@@ -3,7 +3,7 @@ name: Release to npm
 on:
   push:
     tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v*"
 
 permissions:
   contents: read
@@ -24,12 +24,18 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           VERSION="${TAG#v}"
-          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "Invalid tag: $TAG (expected vX.Y.Z)"
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Invalid tag: $TAG (expected vX.Y.Z or vX.Y.Z-rc.N)"
             exit 1
           fi
+          if echo "$VERSION" | grep -q '-'; then
+            NPM_DIST_TAG="next"
+          else
+            NPM_DIST_TAG="latest"
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Publishing version: $VERSION"
+          echo "dist_tag=$NPM_DIST_TAG" >> "$GITHUB_OUTPUT"
+          echo "Publishing version: $VERSION (dist-tag: $NPM_DIST_TAG)"
 
       - uses: pnpm/action-setup@v4
 
@@ -42,7 +48,7 @@ jobs:
         run: node scripts/set-release-version.mjs "${{ steps.meta.outputs.version }}"
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --no-frozen-lockfile
 
       - name: Release test pipeline
         run: pnpm test:ci
@@ -54,31 +60,37 @@ jobs:
 
       - name: Publish spotlight-protocol
         working-directory: packages/spotlight-protocol
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --no-git-checks
+        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish spotlight-memory
         working-directory: packages/spotlight-memory
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --no-git-checks
+        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish spotlight-client
         working-directory: packages/spotlight-client
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --no-git-checks
+        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish spotlight-server
         working-directory: packages/spotlight-server
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --no-git-checks
+        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish spotlight-vue
         working-directory: packages/spotlight-vue
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --no-git-checks
+        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish spotlight
+        working-directory: packages/spotlight
+        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -97,7 +109,7 @@ jobs:
           push: true
           tags: |
             ghcr.io/inupedia/spotlight-server:${{ steps.meta.outputs.version }}
-            ghcr.io/inupedia/spotlight-server:latest
+            ${{ steps.meta.outputs.dist_tag == 'latest' && 'ghcr.io/inupedia/spotlight-server:latest' || '' }}
 
       - name: Summary
         run: |
@@ -106,3 +118,4 @@ jobs:
           echo "Published @inupedia/spotlight-client@${{ steps.meta.outputs.version }}"
           echo "Published @inupedia/spotlight-server@${{ steps.meta.outputs.version }}"
           echo "Published @inupedia/spotlight-vue@${{ steps.meta.outputs.version }}"
+          echo "Published @inupedia/spotlight@${{ steps.meta.outputs.version }}"

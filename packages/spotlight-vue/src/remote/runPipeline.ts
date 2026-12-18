@@ -25,7 +25,16 @@ import {
 import type { HandlerApi } from "../store/pipeline/types.js";
 import type { AgentStep, AgentStepToolCall } from "../store/types.js";
 import type { SpotlightExecutionEvent } from "../store/runtime/types.js";
-import { getSpotlightAppClient, getSpotlightConfig } from "../plugin.js";
+import { nextTick } from "vue";
+import {
+  getSpotlightAppClient,
+  getSpotlightConfig,
+  resolveConfiguredStaticTools,
+} from "../plugin.js";
+import {
+  collectActiveToolDescriptors,
+  composeEffectiveUiContext,
+} from "../runtime/dynamicScope.js";
 import {
   ensureHostToolsManifest,
   executeRemoteHostTool,
@@ -776,6 +785,43 @@ export async function applyLifecycleEvent(
       api.setStep(SPOTLIGHT_PIPELINE_STEP_IDS.answer, nextStatus, nextText);
       return;
     }
+    if (item.type === "user_question") {
+      const { useSpotlightStore } = await import("../store/spotlightStore.js");
+      const store = useSpotlightStore();
+      const stepId = "user_question";
+      ensureStep(api, stepId, "等待选择");
+      if (item.status === "waiting_for_client") {
+        const headline = item.questions[0]?.question ?? "请选择一项继续";
+        api.setStep(stepId, "active", headline);
+        store.setPendingUserQuestion({
+          turnId: event.turnId,
+          requestId: item.requestId,
+          questions: item.questions,
+        });
+      } else if (item.status === "completed") {
+        const picked = (item.answers ?? [])
+          .map((a) =>
+            [...(a.selected ?? []), ...(a.customText ? [a.customText] : [])]
+              .filter(Boolean)
+              .join("、"),
+          )
+          .filter(Boolean)
+          .join("；");
+        api.setStep(stepId, "done", picked ? `已选择：${picked}` : "已确认");
+        store.clearPendingUserQuestion(item.requestId);
+      }
+      return;
+    }
+    if (item.type === "action_card") {
+      const { useSpotlightStore } = await import("../store/spotlightStore.js");
+      useSpotlightStore().appendActionCard({
+        id: item.id,
+        title: item.title,
+        description: item.description,
+        actions: item.actions,
+      });
+      return;
+    }
     if (item.type === "voice_sentence") {
       return;
     }
@@ -818,6 +864,12 @@ async function buildRemotePayload(
     );
   }
   const hostManifest = await ensureHostToolsManifest(signal);
+  const config = getSpotlightConfig();
+  const uiContext = composeEffectiveUiContext(config.getUiContext);
+  const activeTools = collectActiveToolDescriptors(
+    resolveConfiguredStaticTools(config),
+    (uiContext ?? {}) as Record<string, unknown>,
+  );
   const recentHistory = Array.isArray(session.conversationHistory)
     ? session.conversationHistory.slice(-MAX_FALLBACK_CONVERSATION_HISTORY)
     : [];
@@ -827,10 +879,11 @@ async function buildRemotePayload(
       projectId: getSpotlightProjectId(),
       input: userQuestion,
       interactionMode: options?.interactionMode ?? "text",
-      memorySubjectId: getSpotlightConfig().getMemorySubjectId?.() ?? undefined,
+      memorySubjectId: config.getMemorySubjectId?.() ?? undefined,
       memoryRefreshRequested: options?.forceMemoryRefresh === true,
       model: modelPreference.selectedModel || undefined,
-      uiContext: getSpotlightConfig().getUiContext?.() ?? {},
+      uiContext,
+      activeTools,
       sessionState: {
         sessionId: session.sessionId,
         activeTaskId: session.activeTaskId,
@@ -869,10 +922,11 @@ export async function runRemoteSpotlightPipeline(
     options,
   );
   const allowedHostNames = new Set(hostManifest.tools.map((t) => t.name));
+  const sideEffectMap = new Map(
+    hostManifest.tools.map((tool) => [tool.name, tool.sideEffect]),
+  );
   const lookup: ToolLaneLookup = {
-    sideEffectByName: new Map(
-      hostManifest.tools.map((tool) => [tool.name, tool.sideEffect]),
-    ),
+    sideEffectByName: sideEffectMap,
   };
   const client = getSpotlightAppClient();
   const session = useAgentSessionStore();
@@ -972,15 +1026,35 @@ export async function runRemoteSpotlightPipeline(
             executionTarget: "host" as const,
           };
       settleHostToolCall(api, call, result, lookup);
-      await client.submitToolResult(turn.id, {
-        correlationId,
-        success: result.success,
-        output: result.data,
-        error: result.error,
-        errorCode: result.errorCode,
-        trace: result.trace,
-        uiContext: getSpotlightConfig().getUiContext?.() ?? undefined,
-      }, signal);
+      // Allow Vue component mounts / reactive `useSpotlight()` watchers triggered by
+      // this tool execution (e.g. opening a dialog or switching scene) to settle first!
+      await nextTick();
+      const currentConfig = getSpotlightConfig();
+      const nextUiContext = composeEffectiveUiContext(
+        currentConfig.getUiContext,
+      );
+      const nextActiveTools = collectActiveToolDescriptors(
+        resolveConfiguredStaticTools(currentConfig),
+        (nextUiContext ?? {}) as Record<string, unknown>,
+      );
+      for (const tool of nextActiveTools) {
+        allowedHostNames.add(tool.name);
+        sideEffectMap.set(tool.name, tool.sideEffect);
+      }
+      await client.submitToolResult(
+        turn.id,
+        {
+          correlationId,
+          success: result.success,
+          output: result.data,
+          error: result.error,
+          errorCode: result.errorCode,
+          trace: result.trace,
+          uiContext: nextUiContext,
+          activeTools: nextActiveTools,
+        },
+        signal,
+      );
       continue;
     }
     if (event.type !== "item.delta") {

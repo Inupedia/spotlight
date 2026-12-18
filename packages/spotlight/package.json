@@ -1,0 +1,74 @@
+{
+  "name": "@inupedia/spotlight",
+  "version": "1.0.0-rc.1",
+  "description": "Unified L0-L3 progressive frontend SDK for Inupedia Spotlight 1.0",
+  "type": "module",
+  "license": "MIT",
+  "author": "inupedia",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./vue": {
+      "types": "./dist/vue.d.ts",
+      "import": "./dist/vue.js"
+    },
+    "./vite": {
+      "types": "./dist/vite.d.ts",
+      "import": "./dist/vite.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol.d.ts",
+      "import": "./dist/protocol.js"
+    },
+    "./style.css": "./dist/style.css"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "sideEffects": [
+    "**/*.css",
+    "dist/*.css"
+  ],
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "clean": "rm -rf dist",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "pnpm run clean && tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.copyFileSync('../spotlight-vue/dist/assets/spotlight-vue.css','dist/style.css')\" && pnpm run verify:exports",
+    "verify:exports": "node ../scripts/verify-package-exports.mjs",
+    "test": "vitest run",
+    "prepack": "pnpm run build"
+  },
+  "dependencies": {
+    "@inupedia/spotlight-client": "workspace:*",
+    "@inupedia/spotlight-protocol": "workspace:*",
+    "@inupedia/spotlight-vue": "workspace:*"
+  },
+  "peerDependencies": {
+    "pinia": "^2.1.0 || ^3.0.0",
+    "vite": "^5.0.0 || ^6.0.0 || ^7.0.0",
+    "vue": "^3.4.0 || ^3.5.0"
+  },
+  "peerDependenciesMeta": {
+    "pinia": {
+      "optional": true
+    },
+    "vite": {
+      "optional": true
+    },
+    "vue": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.18",
+    "vue": "^3.5.13"
+  }
+}

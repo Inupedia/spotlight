@@ -17,8 +17,13 @@ function compact(value: string | undefined, max: number): string | undefined {
 }
 
 const BUILTIN_SERVER_TOOLS = new Set([
+  "skill",
+  "ask_user_question",
   "project_knowledge_search",
   "web_search",
+  "user_memory_recall",
+  "user_memory_save",
+  "user_memory_forget",
 ]);
 
 /** Validate consumer-owned Skills and bind their tool permissions to registered browser and server tools. */
@@ -45,8 +50,9 @@ export function prepareRunSkills(
       !description ||
       seen.has(name) ||
       raw.disableModelInvocation === true
-    )
+    ) {
       continue;
+    }
     seen.add(name);
     const bodyLimit = Math.min(MAX_SKILL_BODY_CHARS, remainingChars);
     const instruction = compact(raw.skillInstructionBody, bodyLimit);
@@ -88,68 +94,4 @@ export function prepareRunSkills(
     });
   }
   return result;
-}
-
-export function actionToolsAllowedBySkills(
-  tools: FrontendToolDescriptorV1[],
-  skills: SpotlightSkill[],
-): FrontendToolDescriptorV1[] {
-  if (skills.length === 0) return tools;
-  const allowed = new Set(skills.flatMap((skill) => skill.allowedTools ?? []));
-  return tools.filter((tool) => allowed.has(tool.name));
-}
-
-function normalizeQuestion(value: string): string {
-  return value.replace(/[\s，。！？、,.!?]/gu, "").toLowerCase();
-}
-
-export function isCapabilityHelpQuestion(
-  question: string,
-  uiPrompts: Record<string, unknown> | undefined,
-): boolean {
-  const configured = Array.isArray(uiPrompts?.capabilityHelpPatterns)
-    ? uiPrompts.capabilityHelpPatterns.filter(
-        (item): item is string => typeof item === "string",
-      )
-    : [];
-  const patterns =
-    configured.length > 0
-      ? configured
-      : ["你能做什么", "你会什么", "有哪些功能", "what can you do"];
-  const normalized = normalizeQuestion(question);
-  return patterns.some((pattern) => normalized === normalizeQuestion(pattern));
-}
-
-export function buildCapabilityHelp(
-  skills: SpotlightSkill[],
-  tools: FrontendToolDescriptorV1[],
-  uiPrompts: Record<string, unknown> | undefined,
-): string {
-  const availableToolNames = new Set(tools.map((tool) => tool.name));
-  const skillLines = skills.map((skill) => {
-    const examples = skill.capabilityExamples?.slice(0, 3) ?? [];
-    const usableTools = (skill.allowedTools ?? []).filter((name) =>
-      availableToolNames.has(name),
-    );
-    const detail =
-      examples.length > 0
-        ? `例如：${examples.map((item) => `“${item}”`).join("、")}`
-        : skill.description;
-    return `- ${skill.displayName ?? skill.name}：${detail}${usableTools.length > 0 ? `（${usableTools.length} 个页面操作）` : ""}`;
-  });
-  const footer =
-    typeof uiPrompts?.capabilityHelpFooter === "string"
-      ? uiPrompts.capabilityHelpFooter.trim()
-      : "直接用自然语言告诉我你想查询什么，或要页面执行什么操作。";
-  if (skillLines.length > 0) {
-    return ["我当前可以协助这些事项：", "", ...skillLines, "", footer].join(
-      "\n",
-    );
-  }
-  const toolLines = tools
-    .slice(0, 20)
-    .map((tool) => `- ${tool.description || tool.name}`);
-  return ["当前项目注册了以下页面操作：", "", ...toolLines, "", footer].join(
-    "\n",
-  );
 }

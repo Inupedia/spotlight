@@ -69,17 +69,6 @@ export function defineSpotlightConfig(input: SpotlightConfig): SpotlightConfig {
   if (!config.serverUrl?.trim()) {
     throw new Error("Spotlight config: serverUrl is required");
   }
-  if (!config.tools && !config.resources) {
-    throw new Error("Spotlight config: tools or resources are required");
-  }
-  if (config.tools && typeof config.tools !== "function") {
-    const tools = config.tools;
-    if (!Array.isArray(tools) || tools.length === 0) {
-      throw new Error(
-        "Spotlight config: tools must not be empty when provided",
-      );
-    }
-  }
   return config;
 }
 

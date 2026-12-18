@@ -185,9 +185,37 @@ export function createClientToolRegistry(tools: readonly ClientTool[]) {
     );
   }
   return {
-    descriptors: [...byName.values()].map(getClientToolDescriptor),
+    get descriptors(): FrontendToolDescriptorV1[] {
+      return [...byName.values()].map(getClientToolDescriptor);
+    },
+    getAll(): ClientTool[] {
+      return [...byName.values()];
+    },
     has(name: string): boolean {
       return byName.has(name);
+    },
+    register(tool: ClientTool, options?: { replace?: boolean }): () => void {
+      const descriptor = getClientToolDescriptor(tool);
+      if (!options?.replace && byName.has(descriptor.name)) {
+        throw new Error(`Duplicate client tool: ${descriptor.name}`);
+      }
+      if (
+        !isToolTierReplaySafe(descriptor.tier ?? "navigate") &&
+        descriptor.requiresConfirmation !== true
+      ) {
+        throw new Error(
+          `Client tools at the "mutate" tier must set requiresConfirmation: true: ${descriptor.name}.`,
+        );
+      }
+      byName.set(descriptor.name, tool);
+      return () => {
+        if (byName.get(descriptor.name) === tool) {
+          byName.delete(descriptor.name);
+        }
+      };
+    },
+    unregister(name: string): boolean {
+      return byName.delete(name);
     },
     getAvailableToolNames(uiContext: Record<string, unknown> = {}): string[] {
       const available: string[] = [];
@@ -198,6 +226,18 @@ export function createClientToolRegistry(tools: readonly ClientTool[]) {
         }
       }
       return available;
+    },
+    listActiveDescriptors(
+      uiContext: Record<string, unknown> = {},
+    ): FrontendToolDescriptorV1[] {
+      const active: FrontendToolDescriptorV1[] = [];
+      for (const tool of byName.values()) {
+        const when = tool[CLIENT_TOOL_META].when;
+        if (!when || when(uiContext)) {
+          active.push(getClientToolDescriptor(tool));
+        }
+      }
+      return active;
     },
     async execute(
       name: string,

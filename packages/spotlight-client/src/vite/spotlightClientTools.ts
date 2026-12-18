@@ -4,8 +4,8 @@ import * as t from "@babel/types";
 import MagicString from "magic-string";
 import type { Plugin } from "vite";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 export interface SpotlightClientToolsOptions {
   include?: string | RegExp;
@@ -22,11 +22,18 @@ const traverseAst = ((
   traverseImport as unknown as { default?: typeof traverseImport }
 ).default ?? traverseImport) as typeof traverseImport;
 
+interface IndexedFunctionDecl {
+  params: Array<t.FunctionParameter>;
+  returnType?: t.TSTypeAnnotation | t.TypeAnnotation | t.Noop | null;
+  leadingComments: readonly t.Comment[];
+}
+
 interface ModuleTypeIndex {
   filePath: string;
   aliases: Map<string, t.TSType>;
   interfaces: Map<string, t.TSInterfaceDeclaration>;
   constArrays: Map<string, t.ArrayExpression>;
+  functions: Map<string, IndexedFunctionDecl>;
   imports: Map<string, { source: string; imported: string }>;
   reExports: Map<string, { source: string; imported: string }>;
   starExports: string[];
@@ -120,15 +127,33 @@ function indexProgramTypes(
   const aliases = new Map<string, t.TSType>();
   const interfaces = new Map<string, t.TSInterfaceDeclaration>();
   const constArrays = new Map<string, t.ArrayExpression>();
+  const functions = new Map<string, IndexedFunctionDecl>();
   const imports = new Map<string, { source: string; imported: string }>();
   const reExports = new Map<string, { source: string; imported: string }>();
   const starExports: string[] = [];
 
-  const indexVariableDeclaration = (decl: t.VariableDeclaration) => {
+  const indexVariableDeclaration = (
+    decl: t.VariableDeclaration,
+    extraComments: readonly t.Comment[] = [],
+  ) => {
     for (const declarator of decl.declarations) {
       if (!t.isIdentifier(declarator.id)) continue;
       const arr = unwrapConstArrayExpression(declarator.init);
       if (arr) constArrays.set(declarator.id.name, arr);
+      if (
+        declarator.init &&
+        (t.isArrowFunctionExpression(declarator.init) ||
+          t.isFunctionExpression(declarator.init))
+      ) {
+        functions.set(declarator.id.name, {
+          params: declarator.init.params as Array<t.FunctionParameter>,
+          returnType: declarator.init.returnType,
+          leadingComments: [
+            ...(decl.leadingComments ?? []),
+            ...extraComments,
+          ],
+        });
+      }
     }
   };
 
@@ -137,6 +162,12 @@ function indexProgramTypes(
       aliases.set(stmt.id.name, stmt.typeAnnotation);
     } else if (t.isTSInterfaceDeclaration(stmt)) {
       interfaces.set(stmt.id.name, stmt);
+    } else if (t.isFunctionDeclaration(stmt) && stmt.id) {
+      functions.set(stmt.id.name, {
+        params: stmt.params as Array<t.FunctionParameter>,
+        returnType: stmt.returnType,
+        leadingComments: stmt.leadingComments ?? [],
+      });
     } else if (t.isVariableDeclaration(stmt)) {
       indexVariableDeclaration(stmt);
     } else if (t.isExportNamedDeclaration(stmt)) {
@@ -145,8 +176,23 @@ function indexProgramTypes(
           aliases.set(stmt.declaration.id.name, stmt.declaration.typeAnnotation);
         } else if (t.isTSInterfaceDeclaration(stmt.declaration)) {
           interfaces.set(stmt.declaration.id.name, stmt.declaration);
+        } else if (
+          t.isFunctionDeclaration(stmt.declaration) &&
+          stmt.declaration.id
+        ) {
+          functions.set(stmt.declaration.id.name, {
+            params: stmt.declaration.params as Array<t.FunctionParameter>,
+            returnType: stmt.declaration.returnType,
+            leadingComments: [
+              ...(stmt.declaration.leadingComments ?? []),
+              ...(stmt.leadingComments ?? []),
+            ],
+          });
         } else if (t.isVariableDeclaration(stmt.declaration)) {
-          indexVariableDeclaration(stmt.declaration);
+          indexVariableDeclaration(
+            stmt.declaration,
+            stmt.leadingComments ?? [],
+          );
         }
       }
       if (stmt.source) {
@@ -184,10 +230,59 @@ function indexProgramTypes(
     aliases,
     interfaces,
     constArrays,
+    functions,
     imports,
     reExports,
     starExports,
   };
+}
+
+function resolveIndexedFunction(
+  fnName: string,
+  ctx: TypeResolutionContext,
+): { decl: IndexedFunctionDecl; fileCtx: TypeResolutionContext } | null {
+  const visitKey = `${ctx.currentFile}#fn:${fnName}`;
+  if (ctx.visiting.has(visitKey)) return null;
+  const mod = ctx.moduleCache.get(ctx.currentFile);
+  if (!mod) return null;
+  ctx.visiting.add(visitKey);
+  try {
+    const local = mod.functions.get(fnName);
+    if (local) return { decl: local, fileCtx: ctx };
+    const imported = mod.imports.get(fnName) ?? mod.reExports.get(fnName);
+    if (imported) {
+      const targetFile = resolveImportFilePath(
+        ctx.currentFile,
+        imported.source,
+        ctx.aliasMap,
+      );
+      if (!targetFile) return null;
+      const targetMod = loadModuleTypeIndex(targetFile, ctx);
+      if (!targetMod) return null;
+      return resolveIndexedFunction(imported.imported, {
+        ...ctx,
+        currentFile: targetFile,
+      });
+    }
+    for (const starSource of mod.starExports) {
+      const targetFile = resolveImportFilePath(
+        ctx.currentFile,
+        starSource,
+        ctx.aliasMap,
+      );
+      if (!targetFile) continue;
+      const targetMod = loadModuleTypeIndex(targetFile, ctx);
+      if (!targetMod) continue;
+      const resolved = resolveIndexedFunction(fnName, {
+        ...ctx,
+        currentFile: targetFile,
+      });
+      if (resolved) return resolved;
+    }
+    return null;
+  } finally {
+    ctx.visiting.delete(visitKey);
+  }
 }
 
 function resolveConstArrayValues(
@@ -738,8 +833,11 @@ function staticJsonValue(
 }
 
 function shouldInclude(id: string, include: string | RegExp): boolean {
-  const clean = id.split("?", 1)[0];
-  if (!/\.[cm]?[jt]sx?$/.test(clean) || clean.includes("node_modules"))
+  if (id.includes("?vue&type=template") || id.includes("?vue&type=style") || id.includes("?vue&type=custom")) {
+    return false;
+  }
+  const clean = id.split("?", 1)[0]!;
+  if ((!/\.[cm]?[jt]sx?$/.test(clean) && !clean.endsWith(".vue")) || clean.includes("node_modules"))
     return false;
   return typeof include === "string"
     ? clean.includes(include)
@@ -1079,19 +1177,429 @@ function emitResourceProviderDescriptors(
   }
 }
 
+interface ParsedSpotlightJsDoc {
+  hasSpotlightTag: boolean;
+  customToolName?: string;
+  description: string;
+  paramDescriptions: Map<string, string>;
+  confirm: boolean;
+  tier?: ToolTier;
+}
+
+function parseSpotlightJsDocFromComments(
+  comments: readonly t.Comment[],
+): ParsedSpotlightJsDoc {
+  const block = [...comments]
+    .reverse()
+    .find((item) => item.type === "CommentBlock");
+  const paramDescriptions = new Map<string, string>();
+  if (!block) {
+    return {
+      hasSpotlightTag: false,
+      description: "",
+      paramDescriptions,
+      confirm: false,
+    };
+  }
+  const descLines: string[] = [];
+  let hasSpotlightTag = false;
+  let customToolName: string | undefined;
+  let confirm = false;
+  let tier: ToolTier | undefined;
+
+  for (const rawLine of block.value.split("\n")) {
+    const line = rawLine.replace(/^\s*\*\s?/, "").trim();
+    if (!line) continue;
+    if (/^@spotlight(?:\s+([A-Za-z0-9_.-]+))?(?:\s|$)/u.test(line)) {
+      hasSpotlightTag = true;
+      const m = line.match(/^@spotlight(?:\s+([A-Za-z0-9_.-]+))?/u);
+      if (m?.[1]) customToolName = m[1];
+      continue;
+    }
+    if (/^@(?:confirm|requiresConfirmation)\b/u.test(line)) {
+      confirm = true;
+      continue;
+    }
+    const tierMatch = line.match(
+      /^@tier\s+(observe|query|navigate|mutate)\b/u,
+    );
+    if (tierMatch?.[1]) {
+      tier = tierMatch[1] as ToolTier;
+      continue;
+    }
+    const paramMatch = line.match(
+      /^@param\s+(?:\{[^}]+\}\s+)?([A-Za-z0-9_$]+)\s*(?:-\s*)?(.*)$/u,
+    );
+    if (paramMatch?.[1]) {
+      if (paramMatch[2]?.trim()) {
+        paramDescriptions.set(paramMatch[1], paramMatch[2].trim());
+      }
+      continue;
+    }
+    if (!line.startsWith("@")) {
+      descLines.push(line);
+    }
+  }
+
+  return {
+    hasSpotlightTag,
+    customToolName,
+    description: descLines.join(" ").trim(),
+    paramDescriptions,
+    confirm,
+    tier,
+  };
+}
+
+function isFunctionTypeAnnotation(node: t.TSType | undefined): boolean {
+  if (!node) return false;
+  if (t.isTSParenthesizedType(node)) {
+    return isFunctionTypeAnnotation(node.typeAnnotation);
+  }
+  if (t.isTSFunctionType(node)) return true;
+  if (t.isTSUnionType(node)) {
+    const nonUndef = node.types.filter(
+      (member) => !t.isTSUndefinedKeyword(member) && !t.isTSNullKeyword(member),
+    );
+    return nonUndef.length > 0 && nonUndef.every(isFunctionTypeAnnotation);
+  }
+  return false;
+}
+
+function classifyOptionalCallbackParam(rawParam: t.FunctionParameter): {
+  isCallback: boolean;
+  isProgressCallback: boolean;
+} {
+  const hasDefault = t.isAssignmentPattern(rawParam);
+  const param = hasDefault ? rawParam.left : rawParam;
+  if (!t.isIdentifier(param)) {
+    return { isCallback: false, isProgressCallback: false };
+  }
+  if (!param.optional && !hasDefault) {
+    return { isCallback: false, isProgressCallback: false };
+  }
+  const ann = t.isTSTypeAnnotation(param.typeAnnotation)
+    ? param.typeAnnotation.typeAnnotation
+    : undefined;
+  if (!isFunctionTypeAnnotation(ann)) {
+    return { isCallback: false, isProgressCallback: false };
+  }
+  return {
+    isCallback: true,
+    isProgressCallback:
+      param.name === "onProgress" || param.name === "reportProgress",
+  };
+}
+
+function deriveSideEffectFromDoc(
+  doc: Pick<ParsedSpotlightJsDoc, "confirm" | "tier">,
+): "none" | "ui" | "external" {
+  if (doc.confirm) return "external";
+  if (doc.tier === "query" || doc.tier === "observe") return "none";
+  return "ui";
+}
+
+function inferExposedFunctionBinding(
+  fnName: string,
+  decl: IndexedFunctionDecl,
+  doc: ParsedSpotlightJsDoc,
+  fileCtx: TypeResolutionContext,
+): {
+  inputSchema: JsonSchema;
+  callAdapterJs: (targetRef: string) => string;
+} {
+  if (decl.params.length === 0) {
+    return {
+      inputSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      callAdapterJs: (ref) => `() => ${ref}()`,
+    };
+  }
+
+  const paramEntries = decl.params.map((rawParam) => ({
+    rawParam,
+    callbackInfo: classifyOptionalCallbackParam(rawParam),
+  }));
+  const valueEntries = paramEntries.filter((e) => !e.callbackInfo.isCallback);
+  const hasAnyCallback = paramEntries.some((e) => e.callbackInfo.isCallback);
+
+  if (valueEntries.length === 0) {
+    const cbArgs = paramEntries
+      .map((e) =>
+        e.callbackInfo.isProgressCallback ? "__ctx?.reportProgress" : "undefined",
+      )
+      .join(", ");
+    return {
+      inputSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      callAdapterJs: (ref) => `(_input, __ctx) => ${ref}(${cbArgs})`,
+    };
+  }
+
+  // Single object/destructured value parameter (plus optional trailing callbacks): pass input object directly!
+  if (valueEntries.length === 1 && paramEntries[0] && !paramEntries[0].callbackInfo.isCallback) {
+    const p0 = valueEntries[0]!.rawParam;
+    const unwrapped = t.isAssignmentPattern(p0) ? p0.left : p0;
+    const ann =
+      (t.isIdentifier(unwrapped) || t.isObjectPattern(unwrapped)) &&
+      t.isTSTypeAnnotation(unwrapped.typeAnnotation)
+        ? unwrapped.typeAnnotation.typeAnnotation
+        : undefined;
+    const trailingCbArgs = paramEntries
+      .slice(1)
+      .map((e) =>
+        e.callbackInfo.isProgressCallback ? "__ctx?.reportProgress" : "undefined",
+      );
+    const buildDirectObjAdapter = (ref: string) => {
+      if (!hasAnyCallback) return `(__input) => ${ref}(__input ?? {})`;
+      const allArgs = ["__input ?? {}", ...trailingCbArgs].join(", ");
+      return `(__input, __ctx) => ${ref}(${allArgs})`;
+    };
+    if (t.isObjectPattern(unwrapped) && ann) {
+      const schema = schemaFromType(ann, fileCtx);
+      return {
+        inputSchema: schema,
+        callAdapterJs: buildDirectObjAdapter,
+      };
+    }
+    if (t.isIdentifier(unwrapped) && ann) {
+      const schema = schemaFromType(ann, fileCtx);
+      if (schema.type === "object" && schema.properties) {
+        return {
+          inputSchema: schema,
+          callAdapterJs: buildDirectObjAdapter,
+        };
+      }
+    }
+  }
+
+  // Scalar or multi-parameter function `(a: T1, b?: T2)` -> wrap into `{ a, b }`!
+  const properties: Record<string, JsonSchema> = {};
+  const required: string[] = [];
+  const callArgExprs: string[] = [];
+
+  for (let idx = 0; idx < paramEntries.length; idx += 1) {
+    const { rawParam, callbackInfo } = paramEntries[idx]!;
+    if (callbackInfo.isCallback) {
+      callArgExprs.push(
+        callbackInfo.isProgressCallback ? "__ctx?.reportProgress" : "undefined",
+      );
+      continue;
+    }
+    const hasDefault = t.isAssignmentPattern(rawParam);
+    const param = hasDefault ? rawParam.left : rawParam;
+    if (!t.isIdentifier(param)) {
+      throw new Error(
+        `parameter ${idx + 1} of ${fnName} must be a named identifier (or single typed object parameter)`,
+      );
+    }
+    const paramName = param.name;
+    callArgExprs.push(`(__input ?? {})[${JSON.stringify(paramName)}]`);
+    let propSchema: JsonSchema = { type: "string" };
+    if (t.isTSTypeAnnotation(param.typeAnnotation)) {
+      propSchema = {
+        ...schemaFromType(param.typeAnnotation.typeAnnotation, fileCtx),
+      };
+    } else if (hasDefault && t.isAssignmentPattern(rawParam)) {
+      if (t.isBooleanLiteral(rawParam.right)) propSchema = { type: "boolean" };
+      else if (t.isNumericLiteral(rawParam.right))
+        propSchema = { type: "number" };
+      else if (t.isStringLiteral(rawParam.right))
+        propSchema = { type: "string" };
+    } else {
+      throw new Error(
+        `parameter "${paramName}" of ${fnName} needs a TypeScript type annotation`,
+      );
+    }
+    const paramDoc = doc.paramDescriptions.get(paramName);
+    if (paramDoc && !propSchema.description) {
+      propSchema.description = paramDoc;
+    }
+    properties[paramName] = propSchema;
+    if (!param.optional && !hasDefault) {
+      required.push(paramName);
+    }
+  }
+
+  const schema: JsonSchema = {
+    type: "object",
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+    additionalProperties: false,
+  };
+  const argsExpr = callArgExprs.join(", ");
+  return {
+    inputSchema: schema,
+    callAdapterJs: (ref) =>
+      hasAnyCallback
+        ? `(__input, __ctx) => ${ref}(${argsExpr})`
+        : `(__input) => ${ref}(${argsExpr})`,
+  };
+}
+
+function emitUseSpotlightResourceDescriptors(
+  nsValue: string,
+  optionsObj: t.ObjectExpression,
+  onDescriptor?: (descriptor: BuildDescriptor) => void,
+): void {
+  const safeNs = nsValue.trim().replace(/[^a-zA-Z0-9_-]/gu, "_") || "resource";
+  const descProp = objectProperty(optionsObj, "description");
+  const descVal =
+    descProp && t.isObjectProperty(descProp) && t.isStringLiteral(descProp.value)
+      ? descProp.value.value.trim()
+      : safeNs;
+  const base = {
+    namespace: safeNs,
+    version: "1.0.0",
+    riskLevel: "low" as const,
+    requiresConfirmation: false,
+  };
+  onDescriptor?.({
+    ...base,
+    name: `${safeNs}_search`,
+    description: `检索${descVal}（支持关键词模糊匹配与可用状态查看）。`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "名称、编号或别名关键词；留空可列出前若干项",
+        },
+        onlyAvailable: {
+          type: "boolean",
+          description: "是否仅返回当前可用项",
+        },
+        limit: {
+          type: "integer",
+          description: "返回条数上限（默认 15）",
+        },
+      },
+      additionalProperties: false,
+    },
+    tier: "query",
+    sideEffect: "none",
+    replayPolicy: "safe",
+    resource: { namespace: safeNs, operation: "search", inputKey: "query" },
+  });
+
+  const actionsProp = objectProperty(optionsObj, "actions");
+  if (
+    !actionsProp ||
+    !t.isObjectProperty(actionsProp) ||
+    !t.isObjectExpression(actionsProp.value)
+  ) {
+    return;
+  }
+  for (const actionMember of actionsProp.value.properties) {
+    if (
+      !t.isObjectProperty(actionMember) ||
+      !t.isObjectExpression(actionMember.value)
+    ) {
+      continue;
+    }
+    const actionKey = objectKey(actionMember);
+    if (!actionKey) continue;
+    const defObj = actionMember.value;
+    const toolNameProp = objectProperty(defObj, "toolName");
+    const toolName =
+      toolNameProp &&
+      t.isObjectProperty(toolNameProp) &&
+      t.isStringLiteral(toolNameProp.value) &&
+      toolNameProp.value.value.trim()
+        ? toolNameProp.value.value.trim()
+        : `${safeNs}_${actionKey}`;
+    const actionDescProp = objectProperty(defObj, "description");
+    const actionDescription =
+      actionDescProp &&
+      t.isObjectProperty(actionDescProp) &&
+      t.isStringLiteral(actionDescProp.value)
+        ? actionDescProp.value.value.trim()
+        : toolName;
+    onDescriptor?.({
+      ...base,
+      name: toolName,
+      description: actionDescription,
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: `目标${descVal}的精确 ID、名称或关键词`,
+          },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+      tier: "navigate",
+      sideEffect: "ui",
+      replayPolicy: "safe",
+      resource: {
+        namespace: safeNs,
+        operation: "action",
+        action: actionKey,
+        inputKey: "query",
+      },
+    });
+  }
+}
+
 export function transformSpotlightClientTools(
   code: string,
   id: string,
   onDescriptor?: (descriptor: BuildDescriptor) => void,
-  options?: { aliases?: Record<string, string> },
+  options?: { aliases?: Record<string, string>; runtimeImportSource?: string },
 ) {
+  const cleanId = id.split("?", 1)[0]!;
+  if (cleanId.endsWith(".vue")) {
+    const scriptRegex = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+    let vueMagic: MagicString | null = null;
+    let match: RegExpExecArray | null;
+    while ((match = scriptRegex.exec(code)) !== null) {
+      // Skip `<script>` inside HTML comments `<!-- ... -->`
+      const before = code.slice(0, match.index);
+      const lastCommentOpen = before.lastIndexOf("<!--");
+      const lastCommentClose = before.lastIndexOf("-->");
+      if (lastCommentOpen > lastCommentClose) continue;
+      const openTag = `<script${match[1] ?? ""}>`;
+      const scriptBody = match[2] ?? "";
+      const scriptStart = match.index + openTag.length;
+      const scriptEnd = scriptStart + scriptBody.length;
+      const inner = transformSpotlightClientTools(
+        scriptBody,
+        `${cleanId}.ts`,
+        onDescriptor,
+        options,
+      );
+      if (inner) {
+        vueMagic ??= new MagicString(code);
+        vueMagic.overwrite(scriptStart, scriptEnd, `\n${inner.code}\n`);
+      }
+    }
+    if (!vueMagic) return null;
+    return {
+      code: vueMagic.toString(),
+      map: vueMagic.generateMap({ hires: true }),
+    };
+  }
+
   if (
     !code.includes("defineClientTool") &&
-    !code.includes("defineResourceProvider")
+    !code.includes("defineResourceProvider") &&
+    !code.includes("@spotlight") &&
+    !code.includes("spotlightExpose") &&
+    !code.includes("useSpotlight") &&
+    !code.includes("createSpotlight")
   ) {
     return null;
   }
-  const cleanId = id.split("?", 1)[0]!;
+  const runtimePkg =
+    options?.runtimeImportSource ?? "@inupedia/spotlight-client";
   const ast = parse(code, {
     sourceType: "module",
     plugins: ["typescript", "jsx"],
@@ -1109,7 +1617,267 @@ export function transformSpotlightClientTools(
     | { kind: "insert"; position: number; text: string }
     | { kind: "replace"; start: number; end: number; text: string }
   > = [];
+  const appendedRegistrations: string[] = [];
+  let needsRuntimeHelpers = false;
+  let needsVirtualManifestImport = false;
+
+  const registerAnnotatedFunction = (
+    localFnName: string,
+    decl: IndexedFunctionDecl,
+    nodeForError: NodePath,
+  ) => {
+    const doc = parseSpotlightJsDocFromComments(decl.leadingComments);
+    if (!doc.hasSpotlightTag) return;
+    const toolName = doc.customToolName || localFnName;
+    const description = doc.description || toolName;
+    let binding: ReturnType<typeof inferExposedFunctionBinding>;
+    try {
+      binding = inferExposedFunctionBinding(localFnName, decl, doc, typeCtx);
+    } catch (error) {
+      throw nodeForError.buildCodeFrameError(
+        `Cannot infer @spotlight schema for ${localFnName}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const sideEffect = deriveSideEffectFromDoc(doc);
+    const replayPolicy = doc.confirm ? ("never" as const) : ("safe" as const);
+    const riskLevel = doc.confirm ? ("high" as const) : ("low" as const);
+    const descriptor = withTier({
+      name: toolName,
+      version: "1.0.0",
+      description,
+      inputSchema: binding.inputSchema,
+      tier: doc.tier,
+      sideEffect,
+      replayPolicy,
+      riskLevel,
+      requiresConfirmation: doc.confirm,
+    });
+    onDescriptor?.(descriptor);
+    needsRuntimeHelpers = true;
+    appendedRegistrations.push(
+      `__spotlightAutoReg(__spotlightDefineTool({` +
+        `name:${JSON.stringify(descriptor.name)},` +
+        `description:${JSON.stringify(descriptor.description)},` +
+        `schema:{input:${JSON.stringify(descriptor.inputSchema)}},` +
+        `tier:${JSON.stringify(descriptor.tier)},` +
+        `sideEffect:${JSON.stringify(descriptor.sideEffect)},` +
+        `replayPolicy:${JSON.stringify(descriptor.replayPolicy)},` +
+        `riskLevel:${JSON.stringify(descriptor.riskLevel)},` +
+        `requiresConfirmation:${JSON.stringify(descriptor.requiresConfirmation)},` +
+        `handler:${binding.callAdapterJs(localFnName)}` +
+        `}));`,
+    );
+  };
+
   traverseAst(ast, {
+    ExportNamedDeclaration(path) {
+      const decl = path.node.declaration;
+      if (!decl) return;
+      if (t.isFunctionDeclaration(decl) && decl.id) {
+        const indexed =
+          moduleCache.get(cleanId)?.functions.get(decl.id.name) ?? {
+            params: decl.params as Array<t.FunctionParameter>,
+            returnType: decl.returnType,
+            leadingComments: [
+              ...(decl.leadingComments ?? []),
+              ...(path.node.leadingComments ?? []),
+            ],
+          };
+        registerAnnotatedFunction(decl.id.name, indexed, path);
+      } else if (t.isVariableDeclaration(decl)) {
+        for (const declarator of decl.declarations) {
+          if (
+            t.isIdentifier(declarator.id) &&
+            declarator.init &&
+            (t.isArrowFunctionExpression(declarator.init) ||
+              t.isFunctionExpression(declarator.init))
+          ) {
+            const indexed =
+              moduleCache.get(cleanId)?.functions.get(declarator.id.name) ?? {
+                params: declarator.init.params as Array<t.FunctionParameter>,
+                returnType: declarator.init.returnType,
+                leadingComments: [
+                  ...(decl.leadingComments ?? []),
+                  ...(path.node.leadingComments ?? []),
+                ],
+              };
+            registerAnnotatedFunction(declarator.id.name, indexed, path);
+          }
+        }
+      }
+    },
+    CallExpression(path) {
+      if (t.isIdentifier(path.node.callee, { name: "createSpotlight" })) {
+        if (
+          !cleanId.includes("/packages/spotlight-vue/") &&
+          !cleanId.includes("node_modules") &&
+          !code.includes("virtual:spotlight-manifest")
+        ) {
+          needsVirtualManifestImport = true;
+        }
+        return;
+      }
+      if (t.isIdentifier(path.node.callee, { name: "useSpotlightResource" })) {
+        const [nsArg, , optsArg] = path.node.arguments;
+        if (t.isStringLiteral(nsArg) && t.isObjectExpression(optsArg)) {
+          emitUseSpotlightResourceDescriptors(
+            nsArg.value,
+            optsArg,
+            onDescriptor,
+          );
+        }
+        return;
+      }
+      const isExpose = t.isIdentifier(path.node.callee, {
+        name: "spotlightExpose",
+      });
+      const isScopedUse = t.isIdentifier(path.node.callee, {
+        name: "useSpotlight",
+      });
+      if (!isExpose && !isScopedUse) {
+        return;
+      }
+      const arg0 = path.node.arguments[0];
+      if (!t.isObjectExpression(arg0)) return;
+      for (const prop of arg0.properties) {
+        if (!t.isObjectProperty(prop) || prop.computed) continue;
+        const toolName = objectKey(prop);
+        if (!toolName) continue;
+        if (t.isObjectExpression(prop.value)) {
+          const inlineObj = prop.value;
+          const descProp = objectProperty(inlineObj, "description");
+          const description =
+            descProp &&
+            t.isObjectProperty(descProp) &&
+            t.isStringLiteral(descProp.value)
+              ? descProp.value.value.trim()
+              : toolName;
+          const hasSchema = Boolean(
+            objectProperty(inlineObj, "schema") ||
+              objectProperty(inlineObj, "params"),
+          );
+          const handlerProp = objectProperty(inlineObj, "handler");
+          let inferredInput: JsonSchema = {
+            type: "object",
+            properties: {},
+            additionalProperties: false,
+          };
+          if (
+            !hasSchema &&
+            handlerProp &&
+            t.isObjectProperty(handlerProp) &&
+            (t.isArrowFunctionExpression(handlerProp.value) ||
+              t.isFunctionExpression(handlerProp.value))
+          ) {
+            try {
+              inferredInput = inputSchema(handlerProp.value, typeCtx);
+              edits.push({
+                kind: "insert",
+                position: inlineObj.start! + 1,
+                text: `schema:{input:${JSON.stringify(inferredInput)}},`,
+              });
+            } catch {
+              // leave runtime paramsSpecToJsonSchema fallback if untyped
+            }
+          }
+          const tierProp = objectProperty(inlineObj, "tier");
+          const declaredTier =
+            tierProp &&
+            t.isObjectProperty(tierProp) &&
+            t.isStringLiteral(tierProp.value) &&
+            ["observe", "query", "navigate", "mutate"].includes(
+              tierProp.value.value,
+            )
+              ? (tierProp.value.value as ToolTier)
+              : undefined;
+          const confirmProp = objectProperty(inlineObj, "confirm");
+          const confirm =
+            Boolean(
+              confirmProp &&
+                t.isObjectProperty(confirmProp) &&
+                t.isBooleanLiteral(confirmProp.value, { value: true }),
+            );
+          const sideEffect = deriveSideEffectFromDoc({
+            confirm,
+            tier: declaredTier,
+          });
+          onDescriptor?.(
+            withTier({
+              name: toolName,
+              version: "1.0.0",
+              description,
+              inputSchema: inferredInput,
+              tier: declaredTier,
+              ...(isScopedUse ? { deferLoading: true } : {}),
+              sideEffect,
+              replayPolicy: confirm ? "never" : "safe",
+              riskLevel: confirm ? "high" : "low",
+              requiresConfirmation: confirm,
+            }),
+          );
+          continue;
+        }
+        if (!t.isIdentifier(prop.value)) continue;
+        const targetLocalName = prop.value.name;
+        const resolved = resolveIndexedFunction(targetLocalName, typeCtx);
+        if (!resolved) continue;
+        const doc = parseSpotlightJsDocFromComments(
+          resolved.decl.leadingComments,
+        );
+        let binding: ReturnType<typeof inferExposedFunctionBinding>;
+        try {
+          binding = inferExposedFunctionBinding(
+            toolName,
+            resolved.decl,
+            doc,
+            resolved.fileCtx,
+          );
+        } catch (error) {
+          throw path.buildCodeFrameError(
+            `Cannot infer ${isScopedUse ? "useSpotlight" : "spotlightExpose"} schema for ${toolName}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        const description = doc.description || toolName;
+        const sideEffect = deriveSideEffectFromDoc(doc);
+        const replayPolicy = doc.confirm
+          ? ("never" as const)
+          : ("safe" as const);
+        const riskLevel = doc.confirm ? ("high" as const) : ("low" as const);
+        const descriptor = withTier({
+          name: toolName,
+          version: "1.0.0",
+          description,
+          inputSchema: binding.inputSchema,
+          tier: doc.tier,
+          ...(isScopedUse ? { deferLoading: true } : {}),
+          sideEffect,
+          replayPolicy,
+          riskLevel,
+          requiresConfirmation: doc.confirm,
+        });
+        onDescriptor?.(descriptor);
+        needsRuntimeHelpers = true;
+        const replacementToolExpr =
+          `__spotlightDefineTool({` +
+          `name:${JSON.stringify(descriptor.name)},` +
+          `description:${JSON.stringify(descriptor.description)},` +
+          `schema:{input:${JSON.stringify(descriptor.inputSchema)}},` +
+          `tier:${JSON.stringify(descriptor.tier)},` +
+          (isScopedUse ? "deferLoading:true," : "") +
+          `sideEffect:${JSON.stringify(descriptor.sideEffect)},` +
+          `replayPolicy:${JSON.stringify(descriptor.replayPolicy)},` +
+          `riskLevel:${JSON.stringify(descriptor.riskLevel)},` +
+          `requiresConfirmation:${JSON.stringify(descriptor.requiresConfirmation)},` +
+          `handler:${binding.callAdapterJs(targetLocalName)}` +
+          `})`;
+        edits.push({
+          kind: "replace",
+          start: prop.start!,
+          end: prop.end!,
+          text: `${JSON.stringify(toolName)}: ${replacementToolExpr}`,
+        });
+      }
+    },
     VariableDeclarator(path) {
       if (!t.isIdentifier(path.node.id) || !t.isCallExpression(path.node.init))
         return;
@@ -1252,7 +2020,13 @@ export function transformSpotlightClientTools(
       }
     },
   });
-  if (!edits.length) return null;
+  if (
+    !edits.length &&
+    !appendedRegistrations.length &&
+    !needsVirtualManifestImport
+  ) {
+    return null;
+  }
   const magic = new MagicString(code);
   const editPosition = (edit: (typeof edits)[number]) =>
     edit.kind === "insert" ? edit.position : edit.start;
@@ -1260,8 +2034,48 @@ export function transformSpotlightClientTools(
     if (edit.kind === "insert") magic.appendLeft(edit.position, edit.text);
     else magic.overwrite(edit.start, edit.end, edit.text);
   }
+  if (needsVirtualManifestImport) {
+    magic.prepend(`import "virtual:spotlight-manifest";\n`);
+  }
+  if (needsRuntimeHelpers) {
+    magic.prepend(
+      `import { defineTool as __spotlightDefineTool, registerAutoDiscoveredTool as __spotlightAutoReg } from ${JSON.stringify(runtimePkg)};\n`,
+    );
+  }
+  if (appendedRegistrations.length > 0) {
+    magic.append(`\n${appendedRegistrations.join("\n")}\n`);
+  }
   return { code: magic.toString(), map: magic.generateMap({ hires: true }) };
 }
+
+function scanSpotlightAnnotatedModules(rootDir: string): string[] {
+  const srcDir = join(rootDir, "src");
+  if (!existsSync(srcDir)) return [];
+  const found: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (/\.[cm]?tsx?$/u.test(entry.name) && !entry.name.endsWith(".d.ts")) {
+        try {
+          const content = readFileSync(full, "utf8");
+          if (content.includes("@spotlight") || content.includes("spotlightExpose(")) {
+            found.push(full);
+          }
+        } catch {
+          // ignore unreadable file
+        }
+      }
+    }
+  };
+  walk(srcDir);
+  return found.sort();
+}
+
+const VIRTUAL_MANIFEST_ID = "virtual:spotlight-manifest";
+const RESOLVED_VIRTUAL_MANIFEST_ID = "\0virtual:spotlight-manifest";
 
 export default function spotlightClientTools(
   options: SpotlightClientToolsOptions = {},
@@ -1269,20 +2083,26 @@ export default function spotlightClientTools(
   const include = options.include ?? "/src/";
   const descriptors = new Map<string, BuildDescriptor>();
   let productionBuild = false;
+  let rootDir = process.cwd();
   return {
     name: "spotlight-client-tools",
     enforce: "pre",
     configResolved(config) {
+      rootDir = config.root || process.cwd();
       productionBuild =
         config.command === "build" && config.mode === "production";
-      if (
-        productionBuild &&
-        (!options.projectId?.trim() || !options.frontendBuildId?.trim())
-      ) {
-        throw new Error(
-          "spotlightClientTools: projectId and frontendBuildId are required for production builds",
-        );
-      }
+    },
+    resolveId(id) {
+      if (id === VIRTUAL_MANIFEST_ID) return RESOLVED_VIRTUAL_MANIFEST_ID;
+      return null;
+    },
+    load(id) {
+      if (id !== RESOLVED_VIRTUAL_MANIFEST_ID) return null;
+      const files = scanSpotlightAnnotatedModules(rootDir);
+      const imports = files
+        .map((file) => `import ${JSON.stringify(file)};`)
+        .join("\n");
+      return `${imports}\nimport { getAutoDiscoveredTools } from "@inupedia/spotlight-client";\nexport const spotlightDiscoveredTools = getAutoDiscoveredTools();\nexport default spotlightDiscoveredTools;\n`;
     },
     transform(code, id) {
       if (!shouldInclude(id, include)) return null;
@@ -1296,12 +2116,7 @@ export default function spotlightClientTools(
       );
     },
     generateBundle() {
-      if (!productionBuild) return;
-      if (descriptors.size === 0) {
-        throw new Error(
-          "spotlightClientTools: production manifest has no tools",
-        );
-      }
+      if (!productionBuild || descriptors.size === 0) return;
       const unsupported = [...descriptors.values()]
         .filter(
           (descriptor) =>
@@ -1314,10 +2129,15 @@ export default function spotlightClientTools(
           `spotlightClientTools: "mutate" tier tools must set requiresConfirmation: true: ${unsupported.join(", ")}.`,
         );
       }
+      const projectId = options.projectId?.trim() || "spotlight-app";
+      const frontendBuildId =
+        options.frontendBuildId?.trim() ||
+        process.env.VITE_BUILD_SHA?.trim() ||
+        "production";
       const unsigned = {
         protocolVersion: "spotlight.capabilities/1" as const,
-        projectId: options.projectId!.trim(),
-        frontendBuildId: options.frontendBuildId!.trim(),
+        projectId,
+        frontendBuildId,
         tools: [...descriptors.values()].sort((a, b) =>
           a.name.localeCompare(b.name),
         ),

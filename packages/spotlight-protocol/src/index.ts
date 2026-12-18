@@ -259,8 +259,10 @@ export interface CreateRunRequest {
   runtimeState?: SpotlightRuntimeState;
   clientTools?: ClientToolDescriptor[];
   clientToolsManifestVersion?: string;
-  /** Build-pinned browser capability manifest used by the LangGraph Action Agent. */
+  /** Build-pinned browser capability manifest. */
   clientToolManifest?: FrontendToolManifestV1;
+  /** Currently mounted/active tool descriptors (global + active component `useSpotlight()` tools). */
+  activeTools?: import("./capabilities.js").FrontendToolDescriptorV1[];
   skills?: SpotlightSkill[];
   commandCatalog?: SpotlightCommandCatalog;
   /** Browser build id for memory invalidation (from client manifest). */
@@ -306,6 +308,16 @@ export interface HostToolResultRequest {
    * the runtime can refresh its view of the page without a second round trip.
    */
   uiContext?: AgentUiContext;
+  /**
+   * Updated active browser tool descriptors after the handler ran (e.g. a newly
+   * opened dialog or route mounted component-scoped `useSpotlight()` tools).
+   */
+  activeTools?: import("./capabilities.js").FrontendToolDescriptorV1[];
+}
+
+export interface SpotlightUserQuestionAnswerRequest {
+  requestId: string;
+  answers: import("./lifecycle.js").SpotlightUserQuestionAnswerEntry[];
 }
 
 export interface HostToolProgressRequest {

@@ -664,6 +664,106 @@
           </div>
         </div>
       </div>
+
+      <section
+        v-if="pendingQuestion"
+        class="thinking-bar-question-card"
+        aria-live="polite"
+      >
+        <div
+          v-for="q in pendingQuestion.questions"
+          :key="q.id"
+          class="thinking-bar-question-item"
+        >
+          <div class="thinking-bar-question-title">
+            <span v-if="q.header" class="thinking-bar-question-badge">{{
+              q.header
+            }}</span>
+            <span>{{ q.question }}</span>
+          </div>
+          <p v-if="q.detail" class="thinking-bar-question-detail">
+            {{ q.detail }}
+          </p>
+          <div
+            v-if="q.options?.length"
+            class="thinking-bar-question-options"
+          >
+            <button
+              v-for="opt in q.options"
+              :key="opt.label"
+              type="button"
+              class="thinking-bar-question-option"
+              :class="{
+                active: isOptionSelected(q.id, opt.label),
+              }"
+              @click="handleOptionClick(q, opt.label)"
+            >
+              <span class="thinking-bar-question-option-label">{{
+                opt.label
+              }}</span>
+              <span
+                v-if="opt.description"
+                class="thinking-bar-question-option-desc"
+                >{{ opt.description }}</span
+              >
+            </button>
+          </div>
+          <div class="thinking-bar-question-custom">
+            <input
+              v-model="customAnswers[q.id]"
+              type="text"
+              class="thinking-bar-question-input"
+              :placeholder="
+                q.options?.length ? '或输入其他具体名称…' : '请输入具体内容…'
+              "
+              @keydown.enter.prevent="submitQuestionForm"
+            />
+            <button
+              v-if="
+                q.multiSelect ||
+                !q.options?.length ||
+                pendingQuestion.questions.length > 1 ||
+                customAnswers[q.id]?.trim()
+              "
+              type="button"
+              class="thinking-bar-question-submit"
+              @click="submitQuestionForm"
+            >
+              确认
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section
+        v-if="actionCards?.length"
+        class="thinking-bar-action-cards"
+      >
+        <div
+          v-for="card in actionCards"
+          :key="card.id"
+          class="thinking-bar-action-card"
+        >
+          <div class="thinking-bar-action-card-title">{{ card.title }}</div>
+          <p
+            v-if="card.description"
+            class="thinking-bar-action-card-desc"
+          >
+            {{ card.description }}
+          </p>
+          <div class="thinking-bar-action-card-buttons">
+            <button
+              v-for="action in card.actions"
+              :key="action.label"
+              type="button"
+              class="thinking-bar-action-card-btn"
+              @click="$emit('select-action', action)"
+            >
+              {{ action.label }}
+            </button>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
 </template>
@@ -680,7 +780,12 @@ import {
 import { MdPreview } from "md-editor-v3";
 import "md-editor-v3/lib/preview.css";
 import SpotlightMarkdownPreview from "./SpotlightMarkdownPreview.vue";
-import type { ToolTraceEvent } from "@inupedia/spotlight-protocol";
+import type {
+  SpotlightActionCardAction,
+  SpotlightUserQuestionAnswerEntry,
+  SpotlightUserQuestionPrompt,
+  ToolTraceEvent,
+} from "@inupedia/spotlight-protocol";
 import {
   getIntentStepDisplayContent,
   humanizeSpotlightStepContent,
@@ -861,12 +966,77 @@ const props = defineProps<{
   } | null;
   memoryDecision?:
     import("@inupedia/spotlight-protocol").SpotlightMemoryDecision | null;
+  pendingQuestion?: {
+    turnId: string;
+    requestId: string;
+    questions: SpotlightUserQuestionPrompt[];
+  } | null;
+  actionCards?: Array<{
+    id: string;
+    title: string;
+    description?: string;
+    actions: SpotlightActionCardAction[];
+  }>;
 }>();
 
-defineEmits<{
+const emit = defineEmits<{
   close: [];
   "force-refresh": [];
+  "answer-question": [answers: SpotlightUserQuestionAnswerEntry[]];
+  "select-action": [action: SpotlightActionCardAction];
 }>();
+
+const selectedOptions = ref<Record<string, string[]>>({});
+const customAnswers = ref<Record<string, string>>({});
+
+watch(
+  () => props.pendingQuestion?.requestId,
+  () => {
+    selectedOptions.value = {};
+    customAnswers.value = {};
+  },
+);
+
+function isOptionSelected(questionId: string, label: string): boolean {
+  return (selectedOptions.value[questionId] ?? []).includes(label);
+}
+
+function handleOptionClick(q: SpotlightUserQuestionPrompt, label: string) {
+  const totalQuestions = props.pendingQuestion?.questions.length ?? 1;
+  if (!q.multiSelect && totalQuestions === 1) {
+    emit("answer-question", [{ id: q.id, selected: [label] }]);
+    return;
+  }
+  const current = selectedOptions.value[q.id] ?? [];
+  if (q.multiSelect) {
+    selectedOptions.value = {
+      ...selectedOptions.value,
+      [q.id]: current.includes(label)
+        ? current.filter((item) => item !== label)
+        : [...current, label],
+    };
+  } else {
+    selectedOptions.value = {
+      ...selectedOptions.value,
+      [q.id]: [label],
+    };
+  }
+}
+
+function submitQuestionForm() {
+  if (!props.pendingQuestion) return;
+  const answers: SpotlightUserQuestionAnswerEntry[] =
+    props.pendingQuestion.questions.map((q) => {
+      const selected = selectedOptions.value[q.id] ?? [];
+      const customText = customAnswers.value[q.id]?.trim();
+      return {
+        id: q.id,
+        selected,
+        ...(customText ? { customText } : {}),
+      };
+    });
+  emit("answer-question", answers);
+}
 
 const titleText = computed(() => {
   if (isMemoryReuseResult.value) return "项目记忆已回答";

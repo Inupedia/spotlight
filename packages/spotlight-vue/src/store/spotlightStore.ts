@@ -2,9 +2,14 @@
  * Spotlight 指令面板 Store：提交问题走 spotlight-server；此处仅 UI、宿主工具 sink 与遥测。
  */
 import { defineStore } from "pinia";
-import type { SpotlightMemoryDecision } from "@inupedia/spotlight-protocol";
+import type {
+  SpotlightActionCardAction,
+  SpotlightMemoryDecision,
+  SpotlightUserQuestionAnswerEntry,
+  SpotlightUserQuestionPrompt,
+} from "@inupedia/spotlight-protocol";
 import type { ToolResult } from "../types/toolResult.js";
-import { getSpotlightConfig } from "../plugin.js";
+import { getSpotlightAppClient, getSpotlightConfig } from "../plugin.js";
 import {
   cancelRemoteSpotlightRunForSignal,
   ensureSpotlightMeta,
@@ -270,6 +275,19 @@ export type SpotlightSkillPermissionRequest = {
   at: number;
 };
 
+export type SpotlightPendingUserQuestion = {
+  turnId: string;
+  requestId: string;
+  questions: SpotlightUserQuestionPrompt[];
+};
+
+export type SpotlightActionCardDisplay = {
+  id: string;
+  title: string;
+  description?: string;
+  actions: SpotlightActionCardAction[];
+};
+
 export const useSpotlightStore = defineStore("spotlight", {
   state: () => ({
     visible: false,
@@ -282,6 +300,8 @@ export const useSpotlightStore = defineStore("spotlight", {
     agentSteps: [] as AgentStep[],
     executionEvents: [] as SpotlightExecutionEvent[],
     pendingSkillPermission: null as SpotlightSkillPermissionRequest | null,
+    pendingUserQuestion: null as SpotlightPendingUserQuestion | null,
+    actionCards: [] as SpotlightActionCardDisplay[],
     recentQuestions: [] as string[],
     suggestedQuestions: [] as string[],
     pipelinePhase: "idle" as PipelinePhase,
@@ -502,6 +522,8 @@ export const useSpotlightStore = defineStore("spotlight", {
       this.agentSteps = [];
       this.executionEvents = [];
       this.pendingSkillPermission = null;
+      this.pendingUserQuestion = null;
+      this.actionCards = [];
       this.error = "";
       this.result = null;
       this.lastMemoryReplay = null;
@@ -522,6 +544,50 @@ export const useSpotlightStore = defineStore("spotlight", {
       if (!pending) return;
       useAgentSessionStore().grantSkillPermission(pending.skillName);
       this.pendingSkillPermission = null;
+    },
+
+    setPendingUserQuestion(question: SpotlightPendingUserQuestion) {
+      this.pendingUserQuestion = question;
+    },
+
+    clearPendingUserQuestion(requestId?: string) {
+      if (
+        !requestId ||
+        this.pendingUserQuestion?.requestId === requestId
+      ) {
+        this.pendingUserQuestion = null;
+      }
+    },
+
+    async submitPendingUserQuestion(
+      answers: SpotlightUserQuestionAnswerEntry[],
+    ) {
+      const pending = this.pendingUserQuestion;
+      if (!pending) return;
+      this.pendingUserQuestion = null;
+      try {
+        await getSpotlightAppClient().submitUserQuestionAnswer(pending.turnId, {
+          requestId: pending.requestId,
+          answers,
+        });
+      } catch (err) {
+        this.error =
+          err instanceof Error ? err.message : "提交选项失败，请重试";
+      }
+    },
+
+    appendActionCard(card: SpotlightActionCardDisplay) {
+      this.actionCards = [
+        ...this.actionCards.filter((c) => c.id !== card.id),
+        card,
+      ];
+    },
+
+    async triggerActionCard(action: SpotlightActionCardAction) {
+      if (action.prompt?.trim() && !this.loading) {
+        this.prompt = action.prompt.trim();
+        await this.submit();
+      }
     },
 
     /** 供 pipeline handlers 使用，不直接依赖 pinia 的 api 封装 */
@@ -595,6 +661,8 @@ export const useSpotlightStore = defineStore("spotlight", {
       this.result = null;
       this.lastMemoryReplay = null;
       this.lastMemoryDecision = null;
+      this.pendingUserQuestion = null;
+      this.actionCards = [];
       this.executionEvents = [];
       const userQuestion = this.prompt.trim();
       this.lastSubmittedQuestion = userQuestion;

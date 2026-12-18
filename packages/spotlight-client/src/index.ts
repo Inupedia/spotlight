@@ -62,6 +62,7 @@ export {
   type SkillScriptRunResult,
 } from "./skillScriptPath.js";
 export * from "./appClient.js";
+export * from "./expose.js";
 export type {
   SpotlightResourceRef,
   SpotlightResourceSearchInput,

@@ -160,4 +160,234 @@ describe("spotlightClientTools", () => {
       jsonValue(runtimeProvider.tools.map(getClientToolDescriptor)),
     );
   });
+
+  it("extracts zero-wrapper @spotlight JSDoc functions with scalar, union, optional, and @confirm tags", () => {
+    const source = `
+      type LineKey = "main" | "south" | "north";
+
+      /**
+       * 一键显示或隐藏全部生态敏感区图层
+       * @spotlight
+       * @param visible 是否显示全部生态敏感区图层
+       */
+      export function setAllEcologyLayersVisibility(visible: boolean) {
+        return visible;
+      }
+
+      /**
+       * 控制输水线路图层显隐
+       * @spotlight
+       */
+      export const setLineLayersVisibility = (line: LineKey, visible = true) => {
+        return { line, visible };
+      };
+
+      /**
+       * 删除测试标记数据
+       * @spotlight
+       * @confirm
+       */
+      export async function clearAllMarkers(reason?: string) {
+        return reason;
+      }
+    `;
+    const descriptors: Array<Record<string, unknown>> = [];
+    const transformed = transformSpotlightClientTools(
+      source,
+      "/app/src/project/mapLayers.ts",
+      (d) => descriptors.push(d),
+    );
+    expect(transformed?.code).toContain("__spotlightAutoReg");
+    expect(descriptors).toHaveLength(3);
+    expect(descriptors[0]).toMatchObject({
+      name: "setAllEcologyLayersVisibility",
+      description: "一键显示或隐藏全部生态敏感区图层",
+      inputSchema: {
+        type: "object",
+        properties: {
+          visible: {
+            type: "boolean",
+            description: "是否显示全部生态敏感区图层",
+          },
+        },
+        required: ["visible"],
+        additionalProperties: false,
+      },
+      requiresConfirmation: false,
+    });
+    expect(descriptors[1]).toMatchObject({
+      name: "setLineLayersVisibility",
+      inputSchema: {
+        type: "object",
+        properties: {
+          line: { type: "string", enum: ["main", "south", "north"] },
+          visible: { type: "boolean" },
+        },
+        required: ["line"],
+      },
+    });
+    expect(descriptors[2]).toMatchObject({
+      name: "clearAllMarkers",
+      requiresConfirmation: true,
+      riskLevel: "high",
+      tier: "mutate",
+    });
+  });
+
+  it("extracts schemas from spotlightExpose({ fnA, fnB }) without wrapper boilerplate", () => {
+    const source = `
+      import { spotlightExpose } from "@inupedia/spotlight";
+
+      /** 返回项目主场景 */
+      function resetToHome() {}
+
+      /** 切换到指定中场景 */
+      function ensureMidScene(sceneId: "hydraulic" | "tunnel", animate?: boolean) {
+        return { sceneId, animate };
+      }
+
+      export default spotlightExpose({
+        resetToHome,
+        ensureMidScene,
+      });
+    `;
+    const descriptors: Array<Record<string, unknown>> = [];
+    const transformed = transformSpotlightClientTools(
+      source,
+      "/app/src/spotlight.expose.ts",
+      (d) => descriptors.push(d),
+    );
+    expect(transformed?.code).toContain("__spotlightDefineTool");
+    expect(descriptors.map((d) => d.name)).toEqual([
+      "resetToHome",
+      "ensureMidScene",
+    ]);
+    expect(descriptors[1]).toMatchObject({
+      name: "ensureMidScene",
+      description: "切换到指定中场景",
+      inputSchema: {
+        type: "object",
+        properties: {
+          sceneId: { type: "string", enum: ["hydraulic", "tunnel"] },
+          animate: { type: "boolean" },
+        },
+        required: ["sceneId"],
+      },
+    });
+  });
+
+  it("supports .vue SFC useSpotlight, useSpotlightResource, @tier query, and optional onProgress callbacks", () => {
+    const tsSource = `
+      /**
+       * 查询气体监测数据
+       * @spotlight getGasInfo
+       * @tier query
+       */
+      export async function fetchGasData() {
+        return { co: 12 };
+      }
+
+      /**
+       * 打开施工进度面板
+       * @spotlight openConstructionProgress
+       */
+      export async function openConstructionProgressPanel(
+        onProgress?: (summary: string) => void,
+      ) {
+        onProgress?.("loading");
+      }
+    `;
+    const tsDescriptors: Array<Record<string, unknown>> = [];
+    const tsOut = transformSpotlightClientTools(
+      tsSource,
+      "/app/src/actions.ts",
+      (d) => tsDescriptors.push(d),
+    );
+    expect(tsOut?.code).toContain("__ctx?.reportProgress");
+    expect(tsDescriptors).toEqual([
+      expect.objectContaining({
+        name: "getGasInfo",
+        tier: "query",
+        sideEffect: "none",
+        replayPolicy: "safe",
+      }),
+      expect.objectContaining({
+        name: "openConstructionProgress",
+        tier: "navigate",
+        sideEffect: "ui",
+        inputSchema: {
+          type: "object",
+          properties: {},
+          additionalProperties: false,
+        },
+      }),
+    ]);
+
+    const vueSource = `<template>
+  <dialog><button>Close</button></dialog>
+</template>
+<script setup lang="ts">
+import { useSpotlight, useSpotlightResource } from "@inupedia/spotlight/vue";
+
+/** 切换泸定视角 */
+function setView(view: "overview" | "reset") {
+  return { view };
+}
+
+useSpotlight({
+  setLudingPreviewView: setView,
+  selectEntryTab: {
+    description: "切换人员或车辆页签",
+    handler: ({ tab }: { tab: "personnel" | "vehicle" }) => ({ tab }),
+  },
+});
+
+useSpotlightResource("video", [], {
+  description: "现场视频监控通道",
+  actions: {
+    play: {
+      toolName: "playVideoFullscreen",
+      description: "播放指定监控通道",
+      handler: (cam) => cam,
+    },
+  },
+});
+</script>`;
+    const vueDescriptors: Array<Record<string, unknown>> = [];
+    const vueOut = transformSpotlightClientTools(
+      vueSource,
+      "/app/src/LudingPreview.vue",
+      (d) => vueDescriptors.push(d),
+    );
+    expect(vueOut?.code).toContain("<template>");
+    expect(vueOut?.code).toContain("__spotlightDefineTool");
+    expect(vueDescriptors.map((d) => d.name)).toEqual([
+      "setLudingPreviewView",
+      "selectEntryTab",
+      "video_search",
+      "playVideoFullscreen",
+    ]);
+    expect(vueDescriptors[0]).toMatchObject({
+      name: "setLudingPreviewView",
+      deferLoading: true,
+      inputSchema: {
+        type: "object",
+        properties: {
+          view: { type: "string", enum: ["overview", "reset"] },
+        },
+        required: ["view"],
+      },
+    });
+    expect(vueDescriptors[1]).toMatchObject({
+      name: "selectEntryTab",
+      deferLoading: true,
+      inputSchema: {
+        type: "object",
+        properties: {
+          tab: { type: "string", enum: ["personnel", "vehicle"] },
+        },
+        required: ["tab"],
+      },
+    });
+  });
 });

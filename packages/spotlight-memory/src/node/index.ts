@@ -11,12 +11,13 @@ import {
   type ExactMemoryBackend,
   type SemanticMemoryBackend,
 } from "./memoryBackends.js";
-import { MilvusSemanticMemoryStore } from "./milvusSemanticStore.js";
 import { resolvePackMemoryDir, type PackMemoryPaths } from "./paths.js";
-import { RedisExactMemoryStore } from "./redisExactStore.js";
 import { SemanticMemoryStore } from "./semanticStore.js";
 import type { MemoryEntryScope } from "./memoryEntryScope.js";
-import type { SemanticLookupOptions, SemanticWriteResult } from "./memoryStoreTypes.js";
+import type {
+  SemanticLookupOptions,
+  SemanticWriteResult,
+} from "./memoryStoreTypes.js";
 import { logMemoryEvent } from "./memoryLog.js";
 
 export interface SemanticMemoryStoreLike {
@@ -31,7 +32,9 @@ export interface SemanticMemoryStoreLike {
   ): Promise<SemanticWriteResult>;
   touch(entryId: string): void | Promise<void>;
   count(projectId?: string): number | Promise<number>;
-  listEntries(limit?: number): SpotlightMemoryEntry[] | Promise<SpotlightMemoryEntry[]>;
+  listEntries(
+    limit?: number,
+  ): SpotlightMemoryEntry[] | Promise<SpotlightMemoryEntry[]>;
   deleteEntry(entryId: string): boolean | Promise<boolean>;
   deleteAll(projectId: string): number | Promise<number>;
 }
@@ -41,7 +44,9 @@ export interface ExactMemoryStoreLike {
   putExact(cacheKey: string, entry: SpotlightMemoryEntry): Promise<void>;
   hasExact(cacheKey: string): Promise<boolean>;
   touch(entryId: string): Promise<void>;
-  listEntries(limit?: number): SpotlightMemoryEntry[] | Promise<SpotlightMemoryEntry[]>;
+  listEntries(
+    limit?: number,
+  ): SpotlightMemoryEntry[] | Promise<SpotlightMemoryEntry[]>;
   deleteEntry(entryId: string): boolean | Promise<boolean>;
   deleteAll(projectId: string): number | Promise<number>;
   count?(projectId?: string): number | Promise<number>;
@@ -74,18 +79,11 @@ async function refreshLocalMetaIfAvailable(params: {
   projectId: string;
   backends: PackMemoryStores["backends"];
 }): Promise<void> {
-  if (!params.backends.countsAvailable) {
-    refreshPackMemoryMeta({
-      paths: params.paths,
-      exactBackend: params.backends.exact,
-      semanticBackend: params.backends.semantic,
-      countsAvailable: false,
-    });
-    return;
-  }
   refreshPackMemoryMeta({
     paths: params.paths,
-    exactCount: (await Promise.resolve(params.exact.listEntries(Number.MAX_SAFE_INTEGER))).length,
+    exactCount: (
+      await Promise.resolve(params.exact.listEntries(Number.MAX_SAFE_INTEGER))
+    ).length,
     semanticCount: await resolveStoreCount(params.semantic, params.projectId),
     exactBackend: params.backends.exact,
     semanticBackend: params.backends.semantic,
@@ -140,53 +138,6 @@ function createCompositeMemoryStores(
   return { reader, writer };
 }
 
-function createExactStore(params: {
-  paths: PackMemoryPaths;
-  projectId: string;
-  tenantId?: string;
-  lruMax?: number;
-}): { store: ExactMemoryStoreLike; backend: ExactMemoryBackend } {
-  const backend = resolveExactMemoryBackend();
-  if (backend === "redis" && RedisExactMemoryStore.isAvailable()) {
-    return {
-      backend: "redis",
-      store: new RedisExactMemoryStore({
-        projectId: params.projectId,
-        tenantId: params.tenantId,
-        lruMax: params.lruMax,
-      }),
-    };
-  }
-  return {
-    backend: "file",
-    store: new ExactMemoryStore({
-      paths: params.paths,
-      lruMax: params.lruMax,
-    }),
-  };
-}
-
-function createSemanticStore(params: {
-  paths: PackMemoryPaths;
-  projectId: string;
-  tenantId?: string;
-}): { store: SemanticMemoryStoreLike; backend: SemanticMemoryBackend } {
-  const backend = resolveEffectiveSemanticMemoryBackend();
-  if (backend === "milvus" && MilvusSemanticMemoryStore.isAvailable()) {
-    return {
-      backend: "milvus",
-      store: new MilvusSemanticMemoryStore({
-        projectId: params.projectId,
-        tenantId: params.tenantId,
-      }),
-    };
-  }
-  return {
-    backend: "sqlite",
-    store: new SemanticMemoryStore({ paths: params.paths }),
-  };
-}
-
 export function createPackMemoryStores(params: {
   packsRoot: string;
   projectId: string;
@@ -195,17 +146,13 @@ export function createPackMemoryStores(params: {
   lruMax?: number;
 }): PackMemoryStores {
   const paths = resolvePackMemoryDir(params.packsRoot, params.projectId);
-  const { store: exact, backend: exactBackend } = createExactStore({
+  const exact = new ExactMemoryStore({
     paths,
-    projectId: params.projectId,
-    tenantId: params.tenantId,
     lruMax: params.lruMax,
   });
-  const { store: semantic, backend: semanticBackend } = createSemanticStore({
-    paths,
-    projectId: params.projectId,
-    tenantId: params.tenantId,
-  });
+  const semantic = new SemanticMemoryStore({ paths });
+  const exactBackend = resolveExactMemoryBackend();
+  const semanticBackend = resolveEffectiveSemanticMemoryBackend();
   const backends = {
     exact: exactBackend,
     semantic: semanticBackend,
@@ -241,21 +188,12 @@ export function createPackMemoryStores(params: {
 export { ExactMemoryStore } from "./exactStore.js";
 export { SemanticMemoryStore } from "./semanticStore.js";
 export {
-  MilvusSemanticMemoryStore,
-  isMilvusEmbeddingReady,
-  validateMilvusEmbedding,
-} from "./milvusSemanticStore.js";
-export { RedisExactMemoryStore } from "./redisExactStore.js";
-export {
   resolveExactMemoryBackend,
   resolveSemanticMemoryBackend,
   resolveEffectiveSemanticMemoryBackend,
   isRemoteMemoryBackend,
 } from "./memoryBackends.js";
-export {
-  buildCacheKey,
-  createMemoryEntryId,
-} from "./cacheKey.js";
+export { buildCacheKey, createMemoryEntryId } from "./cacheKey.js";
 export {
   createMemoryGate,
   type MemoryGate,
@@ -278,17 +216,6 @@ export {
   type EmbeddingProvider,
   resolveEmbeddingProviderFromEnv,
 } from "./embeddingProvider.js";
-export {
-  getSpotlightRedisClient,
-  isSpotlightRedisConfigured,
-  spotlightRedisKey,
-} from "./redisClient.js";
-export {
-  getSpotlightMilvusClient,
-  isSpotlightMilvusConfigured,
-  resolveSpotlightMilvusDb,
-  SPOTLIGHT_MILVUS_SEMANTIC_COLLECTION,
-} from "./milvusClient.js";
 export type {
   SemanticLookupOptions,
   SemanticWriteResult,

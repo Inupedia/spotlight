@@ -1,53 +1,52 @@
 import { createHash } from "node:crypto";
-import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
-import type { BaseCheckpointSaver, BaseStore } from "@langchain/langgraph";
-import type {
-  AgentUiContext,
-  CreateRunRequest,
-  HostToolResultRequest,
-  SpotlightActiveRun,
-  SpotlightRunStatus,
-  SpotlightRunSummary,
-  SpotlightToolApprovalRequest,
-  SpotlightTurnEvent,
-  ToolTraceEvent,
-} from "@inupedia/spotlight-protocol";
+import { createUserMessage, type LlmAdapter } from "@deepseek-ai/dsh-llm";
 import {
   CAPABILITY_SECURITY_LIMITS_V1,
   deriveToolTier,
   isToolTierReplaySafe,
+  validateJsonSchemaValue,
+  type AgentUiContext,
+  type CreateRunRequest,
+  type FrontendToolDescriptorV1,
+  type HostToolResultRequest,
+  type SpotlightActionCardAction,
+  type SpotlightActiveRun,
+  type SpotlightRunStatus,
+  type SpotlightRunSummary,
+  type SpotlightToolApprovalRequest,
+  type SpotlightTurnEvent,
+  type SpotlightUserQuestionAnswerEntry,
+  type SpotlightUserQuestionAnswerRequest,
+  type SpotlightUserQuestionPrompt,
+  type ToolTraceEvent,
 } from "@inupedia/spotlight-protocol";
 import type {
   HostActionBridge,
   HostActionCall,
-  IntentDecision,
   ProjectPack,
   RunAuthContext,
   RunContext,
   SpotlightToolCallInfo,
 } from "./contracts.js";
-import {
-  compileSpotlightGraph,
-  publicRouteFromLane,
-  workflowRunnableConfig,
-} from "./graph.js";
-import type { SpotlightGraphToolEvent } from "./graph.js";
-import {
-  buildSessionContext,
-  initialMessagesForRun,
-} from "./workflow/sessionContext.js";
-import { initialRuntimeState } from "./workflow/state.js";
-import { SPOKEN_BRIEFING_SKILL_NAME } from "./workflow/spokenBriefingSkill.js";
-import type { IntentRouter } from "./router.js";
 import type { SpotlightDurableState } from "./durableState.js";
 import { SpotlightLifecycleProjector } from "./lifecycleAdapter.js";
 import { SpotlightPolicyEngine } from "./policy.js";
 import {
-  prepareRunContext,
-  structuredOutputQuestion,
-  validateStructuredOutput,
-  type SpotlightContextMetrics,
-} from "./contextBudget.js";
+  assertRegisterableClientTools,
+  isMemoryReadEnabled,
+} from "./safety.js";
+import { prepareRunSkills } from "./skills.js";
+import {
+  SPOTLIGHT_DSH_PROVIDER,
+  SpotlightDshRuntime,
+  type SpotlightModelConfig,
+  SpotlightPreferenceStore,
+  SpotlightFrontendContextController,
+  SpotlightFrontendToolsController,
+  SpotlightInteractionController,
+  SpotlightKnowledgeController,
+  SpotlightSkillScopeController,
+} from "./dsh/index.js";
 
 export type SpotlightServerRunEventBody =
   | {
@@ -59,12 +58,24 @@ export type SpotlightServerRunEventBody =
       matchedSkillNames?: string[];
     }
   | {
+      type: "skill_used";
+      at: number;
+      skill: string;
+      displayName: string;
+      source: "model" | "user" | "router";
+    }
+  | {
       type: "assistant_delta";
       at: number;
       iteration: number;
       delta: string;
     }
-  | { type: "assistant_response"; at: number; iteration: number; content: string }
+  | {
+      type: "assistant_response";
+      at: number;
+      iteration: number;
+      content: string;
+    }
   | {
       type: "voice_sentence";
       at: number;
@@ -93,6 +104,26 @@ export type SpotlightServerRunEventBody =
         approvalReason?: string;
         approvalPending?: boolean;
       };
+    }
+  | {
+      type: "user_question_request";
+      at: number;
+      requestId: string;
+      questions: SpotlightUserQuestionPrompt[];
+    }
+  | {
+      type: "user_question_answered";
+      at: number;
+      requestId: string;
+      answers: SpotlightUserQuestionAnswerEntry[];
+    }
+  | {
+      type: "action_card";
+      at: number;
+      cardId: string;
+      title: string;
+      description?: string;
+      actions: SpotlightActionCardAction[];
     }
   | {
       type: "tool_start";
@@ -163,18 +194,36 @@ interface PendingHostAction {
   approvalReason?: string;
 }
 
+interface PendingUserQuestion {
+  requestId: string;
+  questions: SpotlightUserQuestionPrompt[];
+  resolve: (answers: SpotlightUserQuestionAnswerEntry[]) => void;
+  reject: (error: Error) => void;
+}
+
+export interface DshSessionControllers {
+  skills: SpotlightSkillScopeController;
+  context: SpotlightFrontendContextController;
+  tools: SpotlightFrontendToolsController;
+  knowledge: SpotlightKnowledgeController;
+  interaction: SpotlightInteractionController;
+}
+
 interface RunState {
   id: string;
   sessionId: string | null;
   subjectId?: string;
   request: RunRequest;
+  knownTools: Map<string, FrontendToolDescriptorV1>;
   events: SpotlightServerRunEvent[];
   turnEvents: SpotlightTurnEvent[];
   projector: SpotlightLifecycleProjector;
   subscribers: Set<RunSubscriber>;
   turnSubscribers: Set<TurnSubscriber>;
   pending: Map<string, PendingHostAction>;
+  pendingQuestions: Map<string, PendingUserQuestion>;
   controller: AbortController;
+  cancelAgent: (() => void) | null;
   status: SpotlightRunStatus;
   observed: AgentUiContext | undefined;
   startedAt: number;
@@ -183,9 +232,10 @@ interface RunState {
   toolCalls: number;
   hostDispatches: number;
   hostRedispatches: number;
-  matchedSkillNames: string[];
+  invokedClientTools: string[];
+  invokedKnowledgeTools: number;
   watchdog: NodeJS.Timeout | null;
-  contextMetrics: SpotlightContextMetrics;
+  contextCharacters: number;
   outputCharacters: number;
   assistantResponseEmitted: boolean;
   actualInputTokens: number;
@@ -195,22 +245,20 @@ interface RunState {
 
 export interface RunManagerOptions {
   project: ProjectPack;
-  model: BaseChatModel;
-  router: IntentRouter;
-  /** Create request-scoped models for a frontend-selected model. */
-  modelsForRun?: (modelId: string) => {
-    model: BaseChatModel;
-    router: IntentRouter;
-  };
-  checkpointer: BaseCheckpointSaver;
-  store: BaseStore;
+  /** Shared DSH runtime instance; when omitted, auto-created from `modelConfig` or `llmAdapter`. */
+  dshRuntime?: SpotlightDshRuntime<DshSessionControllers>;
+  modelConfig?: SpotlightModelConfig;
+  llmAdapter?: LlmAdapter;
+  /** Validate/resolve a per-turn model override id. */
+  resolveModelId?: (modelId: string) => string;
+  preferenceStore?: SpotlightPreferenceStore;
+  sessionsDir?: string;
   /** Budget for a host call while a browser is attached. */
   hostActionTimeoutMs?: number;
   /** Total wall-clock budget for a host call, including time spent disconnected. */
   hostActionMaxWaitMs?: number;
   runTtlMs?: number;
   durableState?: SpotlightDurableState;
-  maxContextCharacters?: number;
   /** When true, require explicit POST /v1/turns/:turnId/approvals before accepting risky tool results. */
   enforceServerApprovals?: boolean;
 }
@@ -234,7 +282,9 @@ function canonicalJson(value: unknown): string {
 }
 
 export function computeInputDigest(input: unknown): string {
-  return `sha256:${createHash("sha256").update(canonicalJson(input)).digest("hex")}`;
+  return `sha256:${createHash("sha256")
+    .update(canonicalJson(input))
+    .digest("hex")}`;
 }
 
 function estimateTokensCjkAware(text: string): number {
@@ -271,24 +321,124 @@ function boundJsonBytes<T>(
   }
 }
 
+function validateStructuredOutput(
+  rawText: string,
+  outputSchema: Record<string, unknown> | undefined,
+): string {
+  if (!outputSchema) return rawText;
+  const trimmed = rawText.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu);
+  const candidateText = (fenced ? fenced[1]! : trimmed).trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidateText);
+  } catch {
+    throw new Error(
+      "OUTPUT_SCHEMA_VALIDATION_FAILED: model reply is not valid JSON.",
+    );
+  }
+  const validation = validateJsonSchemaValue(parsed, outputSchema);
+  if (!validation.valid) {
+    throw new Error(
+      `OUTPUT_SCHEMA_VALIDATION_FAILED: ${validation.issues
+        .map((issue) => `${issue.path} ${issue.message}`)
+        .join("; ")}`,
+    );
+  }
+  return JSON.stringify(parsed);
+}
+
+function extractFallbackSessionText(session: {
+  seq: number;
+  eventAt?: (seq: number) => unknown;
+}): string {
+  // In rare cases where a custom adapter finishes without streaming text-delta,
+  // inspect trailing session events backwards for the latest assistant message.
+  if (typeof session.eventAt !== "function") return "";
+  for (let seq = Number(session.seq); seq >= 1; seq -= 1) {
+    const event = session.eventAt(seq) as
+      | {
+          type?: string;
+          data?: {
+            message?: {
+              content?: Array<{ type?: string; text?: string }>;
+            };
+          };
+        }
+      | undefined;
+    if (!event) continue;
+    if (event.type === "turn/start") break;
+    if (event.type === "assistant/message") {
+      const blocks = event.data?.message?.content ?? [];
+      const text = blocks
+        .filter((b) => b.type === "text" && typeof b.text === "string")
+        .map((b) => b.text!)
+        .join("");
+      if (text.trim()) return text;
+    }
+  }
+  return "";
+}
+
 export class RunManager {
   private readonly runs = new Map<string, RunState>();
   private readonly runsBySession = new Map<string, Set<string>>();
+  private readonly sessionQueues = new Map<string, Promise<void>>();
   /** Ids of runs that finished and aged out, so the API can answer 410 not 404. */
   private readonly expired = new Set<string>();
   private readonly policy = new SpotlightPolicyEngine();
+  private runtimePromise: Promise<
+    SpotlightDshRuntime<DshSessionControllers>
+  > | null = null;
+  private ownsRuntime = false;
 
-  constructor(private readonly options: RunManagerOptions) {}
+  constructor(private readonly options: RunManagerOptions) {
+    if (options.dshRuntime) {
+      this.runtimePromise = Promise.resolve(options.dshRuntime);
+    }
+  }
+
+  private getOrCreateRuntime(): Promise<
+    SpotlightDshRuntime<DshSessionControllers>
+  > {
+    if (!this.runtimePromise) {
+      this.ownsRuntime = true;
+      this.runtimePromise = SpotlightDshRuntime.create<DshSessionControllers>({
+        modelConfig: this.options.modelConfig,
+        llmAdapter: this.options.llmAdapter,
+        defaultModel: this.options.modelConfig?.model,
+        sessionsDir: this.options.sessionsDir,
+      });
+    }
+    return this.runtimePromise;
+  }
+
+  async dispose(): Promise<void> {
+    if (this.ownsRuntime && this.runtimePromise) {
+      const rt = await this.runtimePromise.catch(() => null);
+      await rt?.dispose();
+    }
+  }
 
   listServerToolNames(): string[] {
-    return [
-      "skill.invoke",
-      "knowledge.answer",
-      "knowledge.searchWeb",
-      "project_knowledge_search",
-      "web_search",
-      ...this.options.project.serverTools.map((tool) => tool.name),
-    ];
+    const names = ["skill", "ask_user_question"];
+    if (this.options.project.knowledgeProvider) {
+      names.push("project_knowledge_search");
+    }
+    if (this.options.project.webSearchProvider) {
+      names.push("web_search");
+    }
+    if (this.options.preferenceStore) {
+      names.push(
+        "user_memory_recall",
+        "user_memory_save",
+        "user_memory_forget",
+      );
+    }
+    for (const tool of this.options.project.serverTools) {
+      names.push(tool.name);
+    }
+    return names;
   }
 
   providerIds(): { knowledge: string | null; webSearch: string | null } {
@@ -314,23 +464,19 @@ export class RunManager {
 
     const [knowledgeCheck, webCheck] = await Promise.all([
       knowledgeProvider?.checkReady
-        ? knowledgeProvider
-            .checkReady(signal)
-            .catch((err) => ({
-              ok: false,
-              detail: err instanceof Error ? err.message : String(err),
-            }))
+        ? knowledgeProvider.checkReady(signal).catch((err) => ({
+            ok: false,
+            detail: err instanceof Error ? err.message : String(err),
+          }))
         : Promise.resolve({
             ok: true,
             detail: knowledgeProvider ? "configured" : "unconfigured",
           }),
       webProvider?.checkReady
-        ? webProvider
-            .checkReady(signal)
-            .catch((err) => ({
-              ok: false,
-              detail: err instanceof Error ? err.message : String(err),
-            }))
+        ? webProvider.checkReady(signal).catch((err) => ({
+            ok: false,
+            detail: err instanceof Error ? err.message : String(err),
+          }))
         : Promise.resolve({
             ok: true,
             detail: webProvider ? "configured" : "unconfigured",
@@ -364,27 +510,14 @@ export class RunManager {
     const sourceKey = `${projectId}:${sourceThreadId}`;
     const targetKey = `${projectId}:${targetThreadId}`;
     try {
-      const tuple = await this.options.checkpointer.getTuple({
-        configurable: { thread_id: sourceKey },
-      });
-      if (!tuple?.checkpoint) return;
-      await this.options.checkpointer.put(
-        { configurable: { thread_id: targetKey } },
-        structuredClone(tuple.checkpoint),
-        structuredClone(tuple.metadata ?? { source: "fork", step: 0, parents: {} }),
-        {},
-      );
+      const runtime = await this.getOrCreateRuntime();
+      await runtime.forkSession(sourceKey, targetKey);
     } catch {
-      // Checkpointer backends that do not support synthetic puts degrade gracefully.
+      // Non-persisted ephemeral sessions degrade gracefully.
     }
   }
 
   createRun(request: RunRequest): { id: string } {
-    const prepared = prepareRunContext(
-      request,
-      this.options.maxContextCharacters,
-    );
-    request = prepared.request;
     const id = crypto.randomUUID();
     const sessionId = request.sessionId?.trim() || null;
     const startedAt = Date.now();
@@ -395,18 +528,34 @@ export class RunManager {
       request.skills,
     );
     const startEvent = projector.startEvent();
+
+    const knownTools = new Map<string, FrontendToolDescriptorV1>();
+    for (const tool of request.clientToolManifest?.tools ?? []) {
+      knownTools.set(tool.name, tool);
+    }
+    for (const tool of request.activeTools ?? []) {
+      knownTools.set(tool.name, tool);
+    }
+
+    const contextChars =
+      (request.userQuestion?.length ?? 0) +
+      (request.uiContext ? JSON.stringify(request.uiContext).length : 0);
+
     const run: RunState = {
       id,
       sessionId,
       subjectId: request.auth?.subjectId,
       request,
+      knownTools,
       events: [],
       turnEvents: [startEvent],
       projector,
       subscribers: new Set(),
       turnSubscribers: new Set(),
       pending: new Map(),
+      pendingQuestions: new Map(),
       controller: new AbortController(),
+      cancelAgent: null,
       status: "running",
       observed: request.uiContext,
       startedAt,
@@ -415,9 +564,10 @@ export class RunManager {
       toolCalls: 0,
       hostDispatches: 0,
       hostRedispatches: 0,
-      matchedSkillNames: [],
+      invokedClientTools: [],
+      invokedKnowledgeTools: 0,
       watchdog: null,
-      contextMetrics: prepared.metrics,
+      contextCharacters: contextChars,
       outputCharacters: 0,
       assistantResponseEmitted: false,
       actualInputTokens: 0,
@@ -429,8 +579,6 @@ export class RunManager {
       const bucket = this.runsBySession.get(sessionId) ?? new Set<string>();
       bucket.add(id);
       this.runsBySession.set(sessionId, bucket);
-    }
-    if (sessionId) {
       const { auth: _auth, ...storableRequest } = request;
       this.options.durableState?.startTurn(
         {
@@ -445,8 +593,25 @@ export class RunManager {
         run.subjectId,
       );
     }
-    queueMicrotask(() => void this.execute(run));
+    queueMicrotask(() => void this.scheduleExecution(run));
     return { id };
+  }
+
+  private scheduleExecution(run: RunState): Promise<void> {
+    const key = run.sessionId
+      ? `${this.options.project.projectId}:${run.sessionId}`
+      : `${this.options.project.projectId}:ephemeral:${run.id}`;
+    const prev = this.sessionQueues.get(key) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => this.execute(run, key))
+      .finally(() => {
+        if (this.sessionQueues.get(key) === next) {
+          this.sessionQueues.delete(key);
+        }
+      });
+    this.sessionQueues.set(key, next);
+    return next;
   }
 
   getRun(id: string): RunState | undefined {
@@ -475,9 +640,6 @@ export class RunManager {
     return active.sort((a, b) => a.startedAt - b.startedAt);
   }
 
-  /**
-   * Attach a legacy `/v1/runs` listener and replay everything after `afterSeq`.
-   */
   subscribe(
     id: string,
     listener: RunSubscriber,
@@ -499,14 +661,6 @@ export class RunManager {
     };
   }
 
-  /**
-   * Attach a canonical `/v1/turns/:turnId/events` listener.
-   *
-   * Replays from the single authoritative `run.turnEvents` log with immutable
-   * monotonic `seq` numbers, skipping superseded `waiting_for_client` snapshots
-   * for still-pending calls without shifting sequence numbers. Any re-dispatched
-   * pending call gets a strictly greater `seq`, eliminating reconnect deadlocks.
-   */
   subscribeTurn(
     id: string,
     listener: TurnSubscriber,
@@ -590,6 +744,10 @@ export class RunManager {
       pending.reject(new Error("Run finished before the host replied"));
     }
     run.pending.clear();
+    for (const q of run.pendingQuestions.values()) {
+      q.reject(new Error("Run finished before user answered question"));
+    }
+    run.pendingQuestions.clear();
     this.emit(run, body);
     this.options.durableState?.finishTurn(
       run.id,
@@ -608,7 +766,9 @@ export class RunManager {
     if (run.sessionId) {
       const bucket = this.runsBySession.get(run.sessionId);
       bucket?.delete(run.id);
-      if (bucket && bucket.size === 0) this.runsBySession.delete(run.sessionId);
+      if (bucket && bucket.size === 0) {
+        this.runsBySession.delete(run.sessionId);
+      }
     }
     if (this.expired.size >= MAX_REMEMBERED_EXPIRED_RUNS) {
       const oldest = this.expired.values().next().value;
@@ -621,9 +781,7 @@ export class RunManager {
     return {
       request: (call) =>
         new Promise<HostToolResultRequest>((resolve, reject) => {
-          const descriptor = run.request.clientToolManifest?.tools.find(
-            (tool) => tool.name === call.name,
-          );
+          const descriptor = run.knownTools.get(call.name);
           if (!descriptor) {
             reject(new Error(`TOOL_NOT_REGISTERED: ${call.name}`));
             return;
@@ -637,7 +795,9 @@ export class RunManager {
           const inputDigest = computeInputDigest(call.input);
           const approvalRequired = decision.action === "require_approval";
           const approvalReason =
-            decision.action === "require_approval" ? decision.reason : undefined;
+            decision.action === "require_approval"
+              ? decision.reason
+              : undefined;
           if (approvalRequired) {
             this.options.durableState?.recordToolApprovalPending({
               turnId: run.id,
@@ -689,9 +849,6 @@ export class RunManager {
     });
   }
 
-  /**
-   * Re-send outstanding replay-safe calls to a browser that just (re)connected.
-   */
   private redispatchPendingHostActions(run: RunState): void {
     if (run.pending.size === 0) return;
     if (run.status === "waiting_for_host") {
@@ -713,7 +870,12 @@ export class RunManager {
   }
 
   private noteConnectionLoss(run: RunState): void {
-    if (this.hasActiveSubscribers(run) || run.pending.size === 0) return;
+    if (
+      this.hasActiveSubscribers(run) ||
+      (run.pending.size === 0 && run.pendingQuestions.size === 0)
+    ) {
+      return;
+    }
     this.setStatus(
       run,
       "waiting_for_host",
@@ -762,7 +924,12 @@ export class RunManager {
     decidedBy?: string,
   ):
     | { ok: true; status: "approved" | "denied"; inputDigest: string }
-    | { ok: false; code: "CLIENT_TOOL_CALL_NOT_FOUND" | "APPROVAL_INPUT_DIGEST_MISMATCH" } {
+    | {
+        ok: false;
+        code:
+          | "CLIENT_TOOL_CALL_NOT_FOUND"
+          | "APPROVAL_INPUT_DIGEST_MISMATCH";
+      } {
     const run = this.runs.get(runId);
     const pending = run?.pending.get(request.correlationId);
     if (!run || !pending) {
@@ -794,6 +961,31 @@ export class RunManager {
     return { ok: true, status: "approved", inputDigest: pending.inputDigest };
   }
 
+  answerUserQuestion(
+    runId: string,
+    request: SpotlightUserQuestionAnswerRequest,
+  ): boolean {
+    const run = this.runs.get(runId);
+    if (!run) return false;
+    const pending =
+      run.pendingQuestions.get(request.requestId) ??
+      (run.pendingQuestions.size === 1
+        ? [...run.pendingQuestions.values()][0]
+        : undefined);
+    if (!pending) return false;
+    run.pendingQuestions.delete(pending.requestId);
+    const answers = Array.isArray(request.answers) ? request.answers : [];
+    this.emit(run, {
+      type: "user_question_answered",
+      at: Date.now(),
+      requestId: pending.requestId,
+      answers,
+    });
+    if (run.status === "waiting_for_host") this.setStatus(run, "running");
+    pending.resolve(answers);
+    return true;
+  }
+
   reportHostProgress(
     runId: string,
     correlationId: string,
@@ -803,7 +995,7 @@ export class RunManager {
     const pending = run?.pending.get(correlationId);
     const trimmed = summary?.trim();
     if (!run || !pending || !trimmed) return false;
-    pending.connectedMs = 0; // Reset idle timer while host actively reports progress.
+    pending.connectedMs = 0;
     this.emit(run, {
       type: "tool_progress",
       at: Date.now(),
@@ -826,6 +1018,14 @@ export class RunManager {
     ) {
       return false;
     }
+
+    if (Array.isArray(result.activeTools)) {
+      assertRegisterableClientTools(result.activeTools);
+      for (const tool of result.activeTools) {
+        run.knownTools.set(tool.name, tool);
+      }
+    }
+
     run.pending.delete(result.correlationId);
     if (run.pending.size === 0) this.stopWatchdog(run);
 
@@ -845,8 +1045,10 @@ export class RunManager {
             CAPABILITY_SECURITY_LIMITS_V1.maxObservedStateBytes,
             () => ({
               _truncated: true,
-              routePath: (result.uiContext as Record<string, unknown>).routePath,
-              sceneLevel: (result.uiContext as Record<string, unknown>).sceneLevel,
+              routePath: (result.uiContext as Record<string, unknown>)
+                .routePath,
+              sceneLevel: (result.uiContext as Record<string, unknown>)
+                .sceneLevel,
             }),
           )
         : undefined,
@@ -862,28 +1064,40 @@ export class RunManager {
     const run = this.runs.get(id);
     if (!run || isTerminalStatus(run.status)) return false;
     run.controller.abort(new Error("Run cancelled"));
+    try {
+      run.cancelAgent?.();
+    } catch {
+      // Agent may already be idle or tearing down.
+    }
     this.stopWatchdog(run);
     for (const pending of run.pending.values()) {
       pending.reject(new Error("Run cancelled"));
     }
     run.pending.clear();
+    for (const q of run.pendingQuestions.values()) {
+      q.reject(new Error("Run cancelled"));
+    }
+    run.pendingQuestions.clear();
     run.status = "cancelled";
     this.options.durableState?.finishTurn(run.id, "interrupted");
     return true;
   }
 
   private runSummary(run: RunState): SpotlightRunSummary {
+    const estimatedInput = estimateTokensCjkAware(
+      "x".repeat(run.contextCharacters),
+    );
     const estimatedOutput = estimateTokensCjkAware(
       "x".repeat(run.outputCharacters),
     );
     const inputTokens = run.hasActualUsage
       ? run.actualInputTokens
-      : run.contextMetrics.estimatedInputTokens;
+      : estimatedInput;
     const outputTokens = run.hasActualUsage
       ? run.actualOutputTokens
       : estimatedOutput;
     return {
-      steps: run.step,
+      steps: Math.max(1, run.step),
       toolCalls: run.toolCalls,
       hostDispatches: run.hostDispatches,
       hostRedispatches: run.hostRedispatches,
@@ -891,109 +1105,177 @@ export class RunManager {
       inputTokens,
       outputTokens,
       totalTokens: inputTokens + outputTokens,
-      contextCharacters: run.contextMetrics.characters,
-      contextCompacted: run.contextMetrics.compacted,
+      contextCharacters: run.contextCharacters,
+      contextCompacted: false,
     };
   }
 
-  private async execute(run: RunState): Promise<void> {
+  private async execute(run: RunState, sessionKey: string): Promise<void> {
+    if (isTerminalStatus(run.status) || run.controller.signal.aborted) {
+      return;
+    }
     const startedAt = run.startedAt;
-    const turnId = crypto.randomUUID();
+    const turnId = run.id;
+    const project = this.options.project;
+
     this.emit(run, {
       type: "turn_transition",
       at: Date.now(),
       turnId,
-      phase: "routing",
-      summary: "正在识别本次请求属于知识问答、页面操作，还是需要补充信息。",
+      phase: "analyzing",
+      summary: "正在分析您的请求并调度工具。",
     });
+
+    let detachKnowledge: (() => void) | null = null;
+    let detachTools: (() => void) | null = null;
+    let detachInteraction: (() => void) | null = null;
+    const isEphemeral = !run.sessionId;
+
     try {
-      const context: RunContext = {
+      const requestedModel = run.request.model?.trim();
+      const targetModel = requestedModel
+        ? this.options.resolveModelId
+          ? this.options.resolveModelId(requestedModel)
+          : requestedModel
+        : undefined;
+
+      const runtime = await this.getOrCreateRuntime();
+      const entry = await runtime.acquireSession(sessionKey, () => {
+        const meta = {} as DshSessionControllers;
+        return {
+          meta,
+          model: targetModel,
+          setup: (agentCtx, agent) => {
+            meta.skills = new SpotlightSkillScopeController(agentCtx);
+            meta.context = new SpotlightFrontendContextController(agentCtx, {
+              projectId: project.projectId,
+              projectSystemPrompt: project.systemPrompt,
+            });
+            meta.tools = new SpotlightFrontendToolsController(agentCtx, agent);
+            meta.knowledge = new SpotlightKnowledgeController(
+              agentCtx,
+              agent,
+              project,
+              this.options.preferenceStore,
+            );
+            meta.interaction = new SpotlightInteractionController(
+              runtime.ctx,
+              agentCtx,
+              agent,
+              meta.skills,
+            );
+          },
+        };
+      });
+
+      if (run.controller.signal.aborted || isTerminalStatus(run.status)) {
+        return;
+      }
+
+      run.cancelAgent = () => {
+        entry.handle.agent.cancel({ kind: "user" });
+      };
+
+      if (targetModel) {
+        entry.handle.agent.model.select({
+          provider: SPOTLIGHT_DSH_PROVIDER,
+          model: targetModel,
+        });
+      }
+
+      const initialActiveTools =
+        run.request.activeTools ??
+        run.request.clientToolManifest?.tools ??
+        [];
+      assertRegisterableClientTools(initialActiveTools);
+      for (const tool of initialActiveTools) {
+        run.knownTools.set(tool.name, tool);
+      }
+
+      const allKnownTools = [...run.knownTools.values()];
+      const preparedSkills = prepareRunSkills(
+        run.request.skills,
+        allKnownTools,
+        this.listServerToolNames(),
+      );
+      entry.meta.skills.syncSkills(preparedSkills);
+      entry.meta.tools.syncTools(initialActiveTools);
+
+      const memoryEnabled = isMemoryReadEnabled(run.request);
+      const memorySubjectId =
+        run.subjectId ??
+        (
+          run.request as RunRequest & {
+            memorySubjectId?: string;
+          }
+        ).memorySubjectId;
+      const userPreferencesSummary =
+        memoryEnabled && memorySubjectId && this.options.preferenceStore
+          ? this.options.preferenceStore.summarizeForPrompt(
+              project.projectId,
+              memorySubjectId,
+            )
+          : undefined;
+
+      entry.meta.context.updateProjectPrompt(project.systemPrompt);
+      entry.meta.context.updateSnapshot({
+        projectId: project.projectId,
+        interactionMode:
+          run.request.interactionMode === "voice" ? "voice" : "text",
+        uiContext: run.observed,
+        additionalContext: run.request.additionalContext,
+        outputSchema: run.request.outputSchema,
+        memoryEnabled,
+        userPreferencesSummary,
+      });
+
+      const bridge = this.hostBridge(run);
+      const runContext: RunContext = {
         request: run.request,
         runId: run.id,
-        project: this.options.project,
-        host: this.hostBridge(run),
+        project,
+        host: bridge,
         signal: run.controller.signal,
         auth: run.request.auth,
         observed: () => run.observed,
       };
-      const graphOptions = {
-        ...this.options,
-        ...(run.request.model && this.options.modelsForRun
-          ? this.options.modelsForRun(run.request.model)
-          : {}),
-        knowledgeSoftTimeoutMs: this.options.project.knowledgeSoftTimeoutMs,
-        onPhase: (phase: string, summary: string) =>
-          this.emit(run, {
-            type: "turn_transition" as const,
-            at: Date.now(),
-            turnId,
-            phase,
-            summary,
-            matchedSkillNames:
-              phase === "router_done"
-                ? run.matchedSkillNames
-                : phase === "voice_speak_start"
-                  ? [SPOKEN_BRIEFING_SKILL_NAME]
-                  : undefined,
-          }),
-        onDecision: (decision: IntentDecision) => {
-          run.matchedSkillNames = [...(decision.matchedSkillNames ?? [])];
-        },
-        onAssistantDelta: (delta: string) => {
-          if (!delta) return;
-          this.emit(run, {
-            type: "assistant_delta",
-            at: Date.now(),
-            iteration: run.step,
-            delta,
-          });
-        },
-        onAssistantFinal: (content: string) => {
-          // Emit the screen answer immediately before voice_briefing runs so
-          // voice rewriting never blocks on-screen display.
-          if (run.assistantResponseEmitted || run.request.outputSchema) return;
-          run.assistantResponseEmitted = true;
-          run.outputCharacters = content.length;
-          this.emit(run, {
-            type: "assistant_response",
-            at: Date.now(),
-            iteration: run.step,
-            content,
-          });
-        },
-        onUsage: (usage: {
-          inputTokens?: number;
-          outputTokens?: number;
-          totalTokens?: number;
-        }) => {
-          if (
-            typeof usage.inputTokens === "number" ||
-            typeof usage.outputTokens === "number"
-          ) {
-            run.hasActualUsage = true;
-            run.actualInputTokens += usage.inputTokens ?? 0;
-            run.actualOutputTokens += usage.outputTokens ?? 0;
-          }
-        },
-        onTool: (event: SpotlightGraphToolEvent) => {
-          if (event.type === "tool_start") {
+
+      let streamedText = "";
+      let stepHadToolSinceLastText = false;
+      let askedUserQuestion = false;
+
+      detachKnowledge = entry.meta.knowledge.attachTurnObserver({
+        getRunContext: () => runContext,
+        getMemorySubjectId: () => memorySubjectId,
+        isMemoryEnabled: () => memoryEnabled,
+        onKnowledgeEvent: (_source, _providerId, query, ev) => {
+          const callInfo: SpotlightToolCallInfo = {
+            id: ev.callId,
+            name: ev.toolName,
+            input: { query },
+            displayName: ev.displayName,
+            target: "server",
+          };
+          if (ev.kind === "start") {
             run.step += 1;
             run.toolCalls += 1;
+            run.invokedKnowledgeTools += 1;
+            stepHadToolSinceLastText = true;
             this.emit(run, {
               type: "tool_start",
               at: Date.now(),
               iteration: run.step,
-              call: event.call,
+              call: callInfo,
             });
             return;
           }
-          if (event.type === "tool_progress") {
+          if (ev.kind === "progress") {
             this.emit(run, {
               type: "tool_progress",
               at: Date.now(),
               iteration: run.step,
-              call: event.call,
-              summary: event.summary,
+              call: callInfo,
+              summary: ev.summary,
             });
             return;
           }
@@ -1002,90 +1284,268 @@ export class RunManager {
             at: Date.now(),
             iteration: run.step,
             result: {
-              ...event.result,
-              trace: event.result.trace ?? [],
+              call: callInfo,
+              success: ev.success,
+              summary: ev.success
+                ? `检索到 ${ev.items?.length ?? 0} 条相关资料`
+                : ev.error || "检索失败",
+              output: ev.items,
+              error: ev.error,
+              trace: [],
             },
           });
         },
-        onVoiceSentence: (sentence: {
-          index: number;
-          text: string;
-          generation?: number;
-        }) =>
+      });
+
+      detachTools = entry.meta.tools.attachTurnBridge({
+        onToolInvoked: (descriptor) => {
+          const linkedSkill = entry.meta.skills.resolveForTool(descriptor.name);
+          if (linkedSkill) {
+            this.emit(run, {
+              type: "skill_used",
+              at: Date.now(),
+              skill: linkedSkill.originalName,
+              displayName: linkedSkill.displayName,
+              source: "router",
+            });
+          }
+        },
+        onUiContextUpdated: (uiContext) => {
+          run.observed = uiContext;
+          entry.meta.context.updateSnapshot({ uiContext });
+        },
+        dispatchBrowserTool: async ({ callId, descriptor, input, signal }) => {
+          run.step += 1;
+          run.toolCalls += 1;
+          run.invokedClientTools.push(descriptor.name);
+          stepHadToolSinceLastText = true;
+
+          const displayName =
+            descriptor.description?.split(/[（(。；\n]/u)[0]?.trim() ||
+            descriptor.name;
+          const call: HostActionCall = {
+            id: callId,
+            name: descriptor.name,
+            input,
+            displayName,
+          };
+
           this.emit(run, {
-            type: "voice_sentence" as const,
+            type: "tool_start",
             at: Date.now(),
-            ...sentence,
+            iteration: run.step,
+            call: { ...call, target: "browser" },
+          });
+
+          const onAbort = () => {
+            for (const [corrId, p] of run.pending.entries()) {
+              if (p.call.id === callId) {
+                run.pending.delete(corrId);
+                p.reject(new Error("Tool call aborted"));
+              }
+            }
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+
+          try {
+            const response = await bridge.request(call);
+            if (Array.isArray(response.activeTools)) {
+              for (const t of response.activeTools) {
+                run.knownTools.set(t.name, t);
+              }
+            }
+            this.emit(run, {
+              type: "tool_result",
+              at: Date.now(),
+              iteration: run.step,
+              result: {
+                call: { ...call, target: "browser" },
+                success: response.success,
+                summary: response.success
+                  ? `${displayName}已完成`
+                  : response.error || `${displayName}执行失败`,
+                output: response.output,
+                error: response.error,
+                trace: response.trace ?? [],
+              },
+            });
+            return response;
+          } catch (error) {
+            const message =
+              error instanceof Error ? error.message : String(error);
+            this.emit(run, {
+              type: "tool_result",
+              at: Date.now(),
+              iteration: run.step,
+              result: {
+                call: { ...call, target: "browser" },
+                success: false,
+                summary: message,
+                error: message,
+                trace: [],
+              },
+            });
+            throw error;
+          } finally {
+            signal.removeEventListener("abort", onAbort);
+          }
+        },
+      });
+
+      detachInteraction = entry.meta.interaction.attachTurnSink({
+        interactionMode:
+          run.request.interactionMode === "voice" ? "voice" : "text",
+        onReasoningDelta: () => {},
+        onAssistantDelta: (delta) => {
+          if (!delta) return;
+          let chunk = delta;
+          if (
+            stepHadToolSinceLastText &&
+            streamedText.length > 0 &&
+            !streamedText.endsWith("\n") &&
+            !chunk.startsWith("\n")
+          ) {
+            chunk = `\n${chunk}`;
+          }
+          stepHadToolSinceLastText = false;
+          streamedText += chunk;
+          if (run.request.outputSchema) return;
+          this.emit(run, {
+            type: "assistant_delta",
+            at: Date.now(),
+            iteration: run.step,
+            delta: chunk,
+          });
+        },
+        onVoiceSentence: (sentence) => {
+          if (run.request.outputSchema) return;
+          this.emit(run, {
+            type: "voice_sentence",
+            at: Date.now(),
+            index: sentence.index,
+            text: sentence.text,
+          });
+        },
+        onUsage: (usage) => {
+          run.hasActualUsage = true;
+          run.actualInputTokens += usage.inputTokens ?? 0;
+          run.actualOutputTokens += usage.outputTokens ?? 0;
+        },
+        onSkillUsed: (skill) => {
+          this.emit(run, {
+            type: "skill_used",
+            at: Date.now(),
+            skill: skill.name,
+            displayName: skill.displayName,
+            source: skill.source,
+          });
+        },
+        onUserQuestionRequested: ({ requestId, questions, signal }) =>
+          new Promise<SpotlightUserQuestionAnswerEntry[]>((resolve, reject) => {
+            askedUserQuestion = true;
+            stepHadToolSinceLastText = true;
+            run.pendingQuestions.set(requestId, {
+              requestId,
+              questions,
+              resolve,
+              reject,
+            });
+            this.setStatus(
+              run,
+              "waiting_for_host",
+              "等待用户选择或补充参数。",
+            );
+            this.emit(run, {
+              type: "user_question_request",
+              at: Date.now(),
+              requestId,
+              questions,
+            });
+            const onAbort = () => {
+              if (run.pendingQuestions.delete(requestId)) {
+                reject(new Error("User question cancelled"));
+              }
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
           }),
-      };
-      const graph = compileSpotlightGraph(context, graphOptions);
-      const runConfig = {
-        ...workflowRunnableConfig(context),
-        streamMode: ["custom"] as ["custom"],
-      };
+      });
 
-      const sessionContext = buildSessionContext(run.request);
-      const priorState = await graph.getState(runConfig);
-      const checkpointMessageCount = priorState?.values?.messages?.length ?? 0;
-      const messages = initialMessagesForRun(
-        structuredOutputQuestion(
-          run.request.userQuestion,
-          run.request.outputSchema,
-        ),
-        sessionContext,
-        checkpointMessageCount,
+      entry.handle.agent.followup(
+        createUserMessage({
+          content: [{ type: "text", text: run.request.userQuestion }],
+          source: { kind: "user" },
+        }),
       );
 
-      const stream = await graph.stream(
-        initialRuntimeState(run.request.userQuestion, messages),
-        runConfig,
-      );
-      for await (const _chunk of stream) {
-        // Custom stream events are also mirrored through onPhase/onTool.
+      await entry.handle.agent.whenIdle();
+      await runtime.flushSession(sessionKey);
+
+      if (isTerminalStatus(run.status) || run.controller.signal.aborted) {
+        return;
       }
-      const values = (await graph.getState(runConfig)).values;
-      const result = {
-        route: publicRouteFromLane(
-          values.lane,
-          values.invokedClientTools ?? [],
-        ),
-        assistantReply: validateStructuredOutput(
-          values.assistantReply,
-          run.request.outputSchema,
-        ),
-        decision: values.decision,
-        invokedClientTools: values.invokedClientTools ?? [],
-      };
 
-      run.outputCharacters = result.assistantReply.length;
+      const rawReply =
+        streamedText.trim() ||
+        extractFallbackSessionText(
+          entry.handle.agent.session as unknown as {
+            seq: number;
+            eventAt?: (seq: number) => unknown;
+          },
+        );
+      const assistantReply = validateStructuredOutput(
+        rawReply,
+        run.request.outputSchema,
+      );
+
+      run.outputCharacters = assistantReply.length;
       if (!run.assistantResponseEmitted) {
         run.assistantResponseEmitted = true;
         this.emit(run, {
           type: "assistant_response",
           at: Date.now(),
           iteration: run.step,
-          content: result.assistantReply,
+          content: assistantReply,
         });
       }
+
+      const stopReason =
+        run.invokedClientTools.length > 0
+          ? "action"
+          : askedUserQuestion && run.invokedKnowledgeTools === 0
+            ? "clarify"
+            : "knowledge";
+
       this.finish(run, {
         type: "run_completed",
         at: Date.now(),
         runId: run.id,
         turnId,
-        assistantReply: result.assistantReply,
-        commandName: result.invokedClientTools.at(-1) ?? null,
-        stopReason: result.route,
+        assistantReply,
+        commandName: run.invokedClientTools.at(-1) ?? null,
+        stopReason,
         failureClass: null,
         elapsedMs: Date.now() - startedAt,
         summary: this.runSummary(run),
       });
     } catch (error) {
+      if (isTerminalStatus(run.status) || run.controller.signal.aborted) {
+        return;
+      }
       this.finish(run, {
         type: "run_error",
         at: Date.now(),
         runId: run.id,
         error: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      detachKnowledge?.();
+      detachTools?.();
+      detachInteraction?.();
+      run.cancelAgent = null;
+      if (isEphemeral && this.runtimePromise) {
+        const rt = await this.runtimePromise.catch(() => null);
+        await rt?.releaseSession(sessionKey).catch(() => {});
+      }
     }
   }
 }

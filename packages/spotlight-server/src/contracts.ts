@@ -6,41 +6,8 @@ import type {
   HostToolResultRequest,
   ToolExecutionTargetV1,
 } from "@inupedia/spotlight-protocol";
-import type { ClientToolInputNormalizationRemoval } from "./tools.js";
 
 export type AgentRoute = "knowledge" | "action" | "clarify";
-
-/** Which evidence source to use on the knowledge lane. Never run both in parallel. */
-export type KnowledgeSource = "web" | "knowledge";
-
-export type WorkflowLane =
-  | "knowledge"
-  | "action"
-  | "clarify"
-  | "memory_mutate"
-  | "knowledge_then_action";
-
-export type EvidenceSufficiency = "enough" | "partial" | "none";
-
-export interface IntentDecision {
-  route: AgentRoute;
-  confidence: number;
-  reason: string;
-  requestedToolNames: string[];
-  /** Structured arguments extracted for an exactly selected Skill tool. */
-  requestedToolInput?: Record<string, unknown>;
-  /** Sanitized paths removed before Tool schema validation; values are never recorded. */
-  toolInputNormalization?: ClientToolInputNormalizationRemoval[];
-  explicitActionEvidence: string | null;
-  /** Consumer Skills deterministically matched for this turn. */
-  matchedSkillNames?: string[];
-  /**
-   * Knowledge lane only. `web` skips the project knowledge base (Yuxi).
-   * `knowledge` skips public web search. Resolved again at gather time
-   * against which providers are actually configured.
-   */
-  knowledgeSource?: KnowledgeSource;
-}
 
 export interface KnowledgeEvidence {
   content: string;
@@ -48,18 +15,6 @@ export interface KnowledgeEvidence {
   url?: string;
   score?: number;
   metadata?: Record<string, unknown>;
-}
-
-export interface EvidenceBundle {
-  items: KnowledgeEvidence[];
-  citations: string[];
-  sufficiency: EvidenceSufficiency;
-  rawSummary?: string;
-  sourceSummaries: string[];
-  attemptedSources: string[];
-  completedSources: string[];
-  /** When true, checkpointed evidence from prior turns is discarded. */
-  turnReset?: boolean;
 }
 
 export interface SpotlightToolCallInfo {
@@ -150,13 +105,8 @@ export interface ProjectPack {
   videoChannels?: Array<{ id: string; name: string; aliases: string[] }>;
   /** Server-only, explicit allowlist for live video stream relays. */
   videoStreams?: Array<{ id: string; url: string }>;
-  /**
-   * Compact, server-side catalogs used to resolve named UI targets before the
-   * LLM router. This keeps large target sets out of prompts while making exact
-   * names and aliases deterministic.
-   */
   namedTargetCatalogs?: SpotlightNamedTargetCatalog[];
-  /** Soft timeout for slow knowledge providers before falling back to web search. */
+  /** Soft timeout for slow knowledge providers. */
   knowledgeSoftTimeoutMs?: number;
   /** Project-specific Fastify route extension hook (e.g. custom media relays or webhooks). */
   registerRoutes?: (app: FastifyInstance) => void | Promise<void>;
@@ -194,17 +144,6 @@ export interface RunContext {
   signal: AbortSignal;
   /** Verified server-side auth context available to server data tools. */
   auth?: RunAuthContext;
-  /**
-   * Latest observation of the browser UI. Seeded from the run request and
-   * refreshed after every host call, so callers must read it at the moment they
-   * build a prompt rather than capturing it once.
-   */
+  /** Latest observation of the browser UI. */
   observed?: () => AgentUiContext | undefined;
-}
-
-export interface SpotlightRunResult {
-  route: AgentRoute;
-  assistantReply: string;
-  decision: IntentDecision;
-  invokedClientTools: string[];
 }

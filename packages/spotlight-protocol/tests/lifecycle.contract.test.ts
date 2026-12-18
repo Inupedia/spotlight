@@ -17,6 +17,8 @@ describe("Spotlight application lifecycle protocol", () => {
         "memory",
         "agent_message",
         "voice_sentence",
+        "user_question",
+        "action_card",
         "error",
       ],
       toolResultSubmission: true,

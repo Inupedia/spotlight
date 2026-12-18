@@ -25,6 +25,7 @@ try {
     "spotlight-client",
     "spotlight-server",
     "spotlight-vue",
+    "spotlight",
   ]) {
     symlinkSync(
       join(packagesRoot, packageName),
@@ -53,9 +54,40 @@ const imports = [
   {
     id: "@inupedia/spotlight-server",
     assert(mod) {
-      assertExport(mod, "runSpotlightGraph", this.id);
+      assertExport(mod, "SpotlightDshRuntime", this.id);
       assertExport(mod, "buildServer", this.id);
       assertExport(mod, "YuxiKnowledgeProvider", this.id);
+    },
+  },
+  {
+    id: "@inupedia/spotlight",
+    assert(mod) {
+      assertExport(mod, "createSpotlight", this.id);
+      assertExport(mod, "spotlightExpose", this.id);
+      assertExport(mod, "useSpotlight", this.id);
+      assertExport(mod, "useSpotlightResource", this.id);
+      assertExport(mod, "useSpotlightContext", this.id);
+    },
+  },
+  {
+    id: "@inupedia/spotlight/vue",
+    assert(mod) {
+      assertExport(mod, "createSpotlight", this.id);
+      assertExport(mod, "useSpotlight", this.id);
+      assertExport(mod, "vSpotlight", this.id);
+    },
+  },
+  {
+    id: "@inupedia/spotlight/vite",
+    assert(mod) {
+      assertExport(mod, "spotlightVitePlugin", this.id);
+      assertDefault(mod, this.id);
+    },
+  },
+  {
+    id: "@inupedia/spotlight/protocol",
+    assert(mod) {
+      assertExport(mod, "SPOTLIGHT_APP_PROTOCOL_V1", this.id);
     },
   },
   {
