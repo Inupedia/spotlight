@@ -216,6 +216,57 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export interface WaitForConditionOptions {
+  /** Maximum milliseconds to wait before timing out. Defaults to 8000ms. */
+  timeoutMs?: number;
+  /** Polling interval in milliseconds. Defaults to 100ms. */
+  pollIntervalMs?: number;
+  /** Optional abort signal to cancel waiting early. */
+  signal?: AbortSignal;
+  /** Optional delay (ms) before emitting `onProgress` once. Defaults to 500ms. */
+  progressAfterMs?: number;
+  /** Optional progress callback invoked at most once while waiting. */
+  onProgress?: () => void;
+  /** Human-readable error message thrown when `timeoutMs` expires. */
+  timeoutMessage?: string;
+}
+
+/**
+ * Shared abort-safe readiness waiter for asynchronous UI / GIS / 3D engines.
+ * Replaces hand-rolled `while (Date.now() - start < timeout)` polling loops.
+ * Resolves with the first truthy value returned by `check()`.
+ */
+export async function waitForCondition<T>(
+  check: () => T | null | undefined | false,
+  options: WaitForConditionOptions = {},
+): Promise<NonNullable<T>> {
+  const timeoutMs = options.timeoutMs ?? 8_000;
+  const pollIntervalMs = Math.max(15, options.pollIntervalMs ?? 100);
+  const progressAfterMs = options.progressAfterMs ?? 500;
+  const startedAt = Date.now();
+  let notified = false;
+
+  while (!options.signal?.aborted) {
+    const value = check();
+    if (value) {
+      return value as NonNullable<T>;
+    }
+    const elapsed = Date.now() - startedAt;
+    if (elapsed >= timeoutMs) break;
+    if (!notified && options.onProgress && elapsed >= progressAfterMs) {
+      notified = true;
+      options.onProgress();
+    }
+    const remaining = timeoutMs - elapsed;
+    await sleepWithAbort(Math.min(pollIntervalMs, Math.max(1, remaining)), options.signal);
+  }
+
+  if (options.signal?.aborted) {
+    throw new Error(options.timeoutMessage ?? "等待条件已取消");
+  }
+  throw new Error(options.timeoutMessage ?? `等待条件超时（${timeoutMs}ms）`);
+}
+
 function normalizeReadyList(value?: string | string[]): string[] {
   if (!value) return [];
   const raw = Array.isArray(value) ? value : [value];

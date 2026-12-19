@@ -7,6 +7,7 @@ import {
   defineTool,
   executeScopedSpotlightTool,
   resetAllSpotlightScopesForTests,
+  waitForCondition,
 } from "../src/core.js";
 
 describe("Spotlight 1.2 Shared Core Runtime (T04 / T05 / T06)", () => {
@@ -376,5 +377,47 @@ describe("Spotlight 1.2 Shared Core Runtime (T04 / T05 / T06)", () => {
     });
     expect(ok.envelope.success).toBe(true);
     expect(opened).toEqual(["p-1"]);
+  });
+
+  it("waitForCondition resolves on eventual truthy, fires onProgress once, and aborts/times out cleanly", async () => {
+    expect(await waitForCondition(() => "ready", { timeoutMs: 100 })).toBe("ready");
+
+    let attempts = 0;
+    let progressCalls = 0;
+    const val = await waitForCondition(
+      () => {
+        attempts += 1;
+        return attempts >= 4 ? { ok: true } : null;
+      },
+      {
+        timeoutMs: 1000,
+        pollIntervalMs: 20,
+        progressAfterMs: 30,
+        onProgress: () => {
+          progressCalls += 1;
+        },
+      },
+    );
+    expect(val).toEqual({ ok: true });
+    expect(progressCalls).toBe(1);
+
+    await expect(
+      waitForCondition(() => false, {
+        timeoutMs: 50,
+        pollIntervalMs: 15,
+        timeoutMessage: "MODEL_TIMEOUT",
+      }),
+    ).rejects.toThrow("MODEL_TIMEOUT");
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    await expect(
+      waitForCondition(() => false, {
+        timeoutMs: 2000,
+        pollIntervalMs: 20,
+        signal: ac.signal,
+        timeoutMessage: "ABORTED",
+      }),
+    ).rejects.toThrow("ABORTED");
   });
 });

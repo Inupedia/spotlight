@@ -151,17 +151,103 @@ function patchViteConfigSource(raw: string): {
   };
 }
 
+function resolveLocalImportFile(
+  fromFile: string,
+  specifier: string,
+  projectRoot: string,
+): string | null {
+  let base: string | null = null;
+  if (specifier.startsWith(".") || specifier.startsWith("/")) {
+    base = specifier.startsWith("/")
+      ? specifier
+      : resolve(fromFile, "..", specifier);
+  } else if (specifier.startsWith("@/")) {
+    base = resolve(projectRoot, "src", specifier.slice(2));
+  }
+  if (!base) return null;
+  const stripped = base.replace(/\.(?:mjs|cjs|jsx|js)$/u, "");
+  for (const candidate of [
+    base,
+    `${stripped}.ts`,
+    `${stripped}.tsx`,
+    `${stripped}.mts`,
+    `${stripped}.js`,
+    `${stripped}.jsx`,
+    `${stripped}.mjs`,
+    resolve(stripped, "index.ts"),
+    resolve(stripped, "index.tsx"),
+    resolve(stripped, "index.js"),
+  ]) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function sourceDirectlyInstallsSpotlight(source: string): boolean {
+  return (
+    /\bcreateSpotlight\s*\(/u.test(source) ||
+    /<\s*SpotlightProvider\b/u.test(source) ||
+    /\bmountSpotlight\s*\(/u.test(source)
+  );
+}
+
+function sourceAlreadyIntegratesSpotlight(
+  raw: string,
+  entryPath?: string,
+  projectRoot?: string,
+): { integrated: boolean; reason?: string } {
+  if (sourceDirectlyInstallsSpotlight(raw)) {
+    return { integrated: true, reason: "Application entry already integrates Spotlight" };
+  }
+  // Follow local helper imports (e.g. `import { createAppSpotlight } from "@/service/spotlight"`)
+  // so wrapped installers are never duplicated.
+  if (entryPath && projectRoot) {
+    const importRegex = /import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/gu;
+    let match: RegExpExecArray | null;
+    while ((match = importRegex.exec(raw)) !== null) {
+      const whole = match[0] ?? "";
+      if (/^import\s+type\b/u.test(whole)) continue;
+      const spec = match[1];
+      if (!spec || (!spec.startsWith(".") && !spec.startsWith("/") && !spec.startsWith("@/"))) {
+        continue;
+      }
+      const target = resolveLocalImportFile(entryPath, spec, projectRoot);
+      if (!target) continue;
+      try {
+        const targetSource = readFileSync(target, "utf8");
+        if (
+          targetSource.includes("@inupedia/spotlight") &&
+          sourceDirectlyInstallsSpotlight(targetSource)
+        ) {
+          return {
+            integrated: true,
+            reason: `Application entry already integrates Spotlight via wrapper module (${relative(projectRoot, target)})`,
+          };
+        }
+      } catch {
+        // ignore unreadable imported helper
+      }
+    }
+  }
+  return { integrated: false };
+}
+
 function patchEntrySource(
   raw: string,
   framework: DetectedFramework,
   projectId: string,
-): { changed: boolean; next: string; manualReason?: string } {
-  if (
-    raw.includes("createSpotlight(") ||
-    raw.includes("SpotlightProvider") ||
-    raw.includes("mountSpotlight(")
-  ) {
-    return { changed: false, next: raw };
+  entryPath?: string,
+  projectRoot?: string,
+): { changed: boolean; next: string; manualReason?: string; alreadyIntegratedReason?: string } {
+  const existing = sourceAlreadyIntegratesSpotlight(raw, entryPath, projectRoot);
+  if (existing.integrated) {
+    return {
+      changed: false,
+      next: raw,
+      alreadyIntegratedReason: existing.reason,
+    };
   }
   const { bom, eol, body } = detectLineEndingAndBom(raw);
 
@@ -313,7 +399,7 @@ export function runSpotlightInit(
     const entryPath = candidateEntries[0]!;
     const rel = relative(projectRoot, entryPath);
     const raw = readFileSync(entryPath, "utf8");
-    const res = patchEntrySource(raw, framework, projectId);
+    const res = patchEntrySource(raw, framework, projectId, entryPath, projectRoot);
     if (res.manualReason) {
       patches.push({
         file: rel,
@@ -334,7 +420,7 @@ export function runSpotlightInit(
         changed: res.changed,
         reason: res.changed
           ? `Install Spotlight (${framework}, activation: "on-demand") in entry`
-          : "Application entry already integrates Spotlight",
+          : (res.alreadyIntegratedReason ?? "Application entry already integrates Spotlight"),
         ...(res.changed ? { before: raw, after: res.next } : {}),
       });
       if (options.apply && res.changed) {

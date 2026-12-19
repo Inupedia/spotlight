@@ -27,6 +27,14 @@ export {
   type UseSpotlightReadyOptions,
 } from "./composables/useSpotlightReady.js";
 export {
+  executeSpotlightQuickAction,
+  type ExecuteQuickActionOptions,
+} from "./composables/executeQuickAction.js";
+export {
+  waitForCondition,
+  type WaitForConditionOptions,
+} from "@inupedia/spotlight-client/core";
+export {
   useSpotlightResource,
   type UseSpotlightResourceAction,
   type UseSpotlightResourceOptions,
@@ -40,6 +48,7 @@ export {
   defineSpotlightConfig,
   SPOTLIGHT_CONFIG_KEY,
   type SpotlightConfig,
+  type SpotlightQuickAction,
   type SpotlightQuickPanelActions,
   type SpotlightUiMode,
   type SpotlightVuePluginOptions,

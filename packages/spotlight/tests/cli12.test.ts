@@ -1,6 +1,8 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   generateReviewedSpotlightConfig,
@@ -113,6 +115,54 @@ describe("Spotlight 1.2 CLI (T14)", () => {
       writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "strict-demo" }), "utf8");
       const exitCode = runSpotlightCli(["verify", dir, "--strict"]);
       expect(exitCode).toBe(1);
+    }),
+  );
+
+  it(
+    "init detects wrapped installers imported via @/ alias without duplicating createSpotlight",
+    withTempDir((dir) => {
+      mkdirSync(join(dir, "src/service"), { recursive: true });
+      writeFileSync(
+        join(dir, "package.json"),
+        JSON.stringify({ name: "wrapped-vue", dependencies: { vue: "^3.5.0" } }),
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "vite.config.ts"),
+        `import { spotlightVitePlugin } from "@inupedia/spotlight/vite";\nexport default { plugins: [spotlightVitePlugin({})] };\n`,
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "src/service/spotlight.ts"),
+        `import { createSpotlight } from "@inupedia/spotlight/vue";\nexport function createAppSpotlight(opts: any) { return createSpotlight(opts); }\n`,
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "src/main.ts"),
+        `import { createApp } from "vue";\nimport { createAppSpotlight } from "@/service/spotlight";\nconst app = createApp({});\napp.use(createAppSpotlight({}));\napp.mount("#app");\n`,
+        "utf8",
+      );
+
+      const dry = runSpotlightInit({ projectRoot: dir, apply: false });
+      expect(dry.patches.every((p) => !p.changed)).toBe(true);
+      expect(
+        dry.patches.find((p) => p.file === "src/main.ts")?.reason,
+      ).toContain("wrapper module");
+    }),
+  );
+
+  it(
+    "CLI executes properly when invoked through a pnpm-style symlink",
+    withTempDir((dir) => {
+      const cliReal = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+      const linkPath = join(dir, "spotlight-bin");
+      symlinkSync(cliReal, linkPath);
+      const out = execFileSync(process.execPath, [linkPath, "init", dir, "--dry-run", "--json"], {
+        encoding: "utf8",
+      });
+      const parsed = JSON.parse(out);
+      expect(parsed.remoteVerificationStatus).toBe("unverified_offline");
+      expect(parsed.framework).toBe("vanilla");
     }),
   );
 });

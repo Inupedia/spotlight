@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -438,9 +438,15 @@ const isCliMain =
   Boolean(process.argv[1]) &&
   (() => {
     try {
-      return resolve(process.argv[1]!) === fileURLToPath(import.meta.url);
+      const invokedPath = realpathSync(resolve(process.argv[1]!));
+      const modulePath = realpathSync(fileURLToPath(import.meta.url));
+      return invokedPath === modulePath;
     } catch {
-      return false;
+      try {
+        return resolve(process.argv[1]!) === fileURLToPath(import.meta.url);
+      } catch {
+        return false;
+      }
     }
   })();
 

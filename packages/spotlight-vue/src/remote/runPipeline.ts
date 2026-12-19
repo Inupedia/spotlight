@@ -1153,6 +1153,15 @@ export async function runRemoteSpotlightPipeline(
           timeoutMs: currentConfig.pageReadyTimeoutMs ?? 5_000,
           signal: runSig,
         });
+      } else if (
+        currentConfig.legacyGlobalReadyWait === undefined &&
+        scope.readyBarriers.size > 0 &&
+        !scope.runtime.__warnedLegacyGlobalReadyWait
+      ) {
+        scope.runtime.__warnedLegacyGlobalReadyWait = true;
+        console.warn(
+          "[Spotlight 1.2] Registered ready barriers are not awaited globally after tools without `effects.waitFor`. Declare `effects: { waitFor: [...] }` on the tool or opt into `legacyGlobalReadyWait: true`.",
+        );
       }
       const rawUiContext = composeEffectiveUiContext(
         currentConfig.getUiContext,

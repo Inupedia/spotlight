@@ -1,6 +1,6 @@
 {
   "name": "@inupedia/spotlight",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Unified L0-L3 progressive frontend SDK for Inupedia Spotlight 1.0",
   "type": "module",
   "license": "MIT",
@@ -20,6 +20,18 @@
     "./vue": {
       "types": "./dist/vue.d.ts",
       "import": "./dist/vue.js"
+    },
+    "./vue/plugin": {
+      "types": "./dist/vue/plugin.d.ts",
+      "import": "./dist/vue/plugin.js"
+    },
+    "./vue/testing": {
+      "types": "./dist/vue/testing.d.ts",
+      "import": "./dist/vue/testing.js"
+    },
+    "./vue/components": {
+      "types": "./dist/vue/components.d.ts",
+      "import": "./dist/vue/components.js"
     },
     "./react": {
       "types": "./dist/react/index.d.ts",
