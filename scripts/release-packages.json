@@ -1,0 +1,10 @@
+{
+  "packages": [
+    { "name": "@inupedia/spotlight-protocol", "dir": "packages/spotlight-protocol" },
+    { "name": "@inupedia/spotlight-memory", "dir": "packages/spotlight-memory" },
+    { "name": "@inupedia/spotlight-client", "dir": "packages/spotlight-client" },
+    { "name": "@inupedia/spotlight-server", "dir": "packages/spotlight-server" },
+    { "name": "@inupedia/spotlight-vue", "dir": "packages/spotlight-vue" },
+    { "name": "@inupedia/spotlight", "dir": "packages/spotlight" }
+  ]
+}

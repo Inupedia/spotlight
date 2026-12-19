@@ -33,6 +33,40 @@ export {
   type ValidateSpotlightCapabilitiesResult,
 } from "./capabilities/validateCapabilities.js";
 export {
+  runSpotlightInit,
+  type DetectedFramework,
+  type InitPatchPreview,
+  type SpotlightInitOptions,
+  type SpotlightInitResult,
+} from "./cli/initProject.js";
+export {
+  generateReviewedSpotlightConfig,
+  type ReviewGenerateOptions,
+  type ReviewGenerateResult,
+} from "./cli/reviewGenerate.js";
+export {
+  runProjectAdminCommand,
+  type ProjectAdminCliOptions,
+} from "./cli/projectAdminCli.js";
+export {
+  APP_SKILL_DEFAULT_ROOTS,
+  compileProjectSkills,
+  emitPrecompiledSkillsModule,
+  type CompileProjectSkillsOptions,
+  type CompiledProjectSkillsResult,
+} from "./capabilities/skillCompiler.js";
+export {
+  detectSensitiveCandidate,
+  scanMultiFrameworkSource,
+  scanOpenApiCandidates,
+  type MultiFrameworkScanResult,
+  type SensitiveCheckResult,
+} from "./scanner/multiFrameworkDiscovery.js";
+export {
+  resolveSpotlightDevAliases,
+  type ResolveSpotlightDevAliasesOptions,
+} from "../vite/devResolver.js";
+export {
   analyzeFunctionRisk,
   discoverVirtualAutoCatalog,
   scanProjectCapabilities,

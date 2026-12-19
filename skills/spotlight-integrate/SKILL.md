@@ -1,9 +1,9 @@
 ---
 name: spotlight-integrate
-description: Agentizes an existing frontend with Inupedia Spotlight 1.1 (Lite zero-config SDK + Vite virtual lazy catalog + DSH headless runtime). Supports three explicit modes and defaults to Quick mode ("帮我接入 Spotlight"): 4 steps, <=15 handwritten lines, 0 business source edits, 0 mandatory config files, and 0 committed generated files. Use Extend mode for targeted domain scenarios (resources, gated writes, GIS/BIM ready barriers, voice/avatar plugins) and Audit mode for full Stage 0-6 enterprise capability audits and INTEGRATION_REPORT.md scorecards.
+description: Agentizes an existing Vue, React, or Vanilla JS frontend with Inupedia Spotlight 1.2 (framework-agnostic /core, on-demand UI, reviewed build-time discovery, precompiled zero-YAML skills, and multi-project DSH runtime). Supports three explicit modes and defaults to Quick mode ("帮我接入 Spotlight"): `spotlight init --dry-run/--apply`, <=15 handwritten lines, 0 business source edits, 0 committed generated files. Use Extend mode for reviewed business bindings (`spotlight generate --review`), resources, gated writes, `requiresReady`/`effects.waitFor` barriers, or voice/avatar plugins; use Audit mode for full Stage 0-6 enterprise capability audits and strict verification.
 ---
 
-# Spotlight Integrate (1.1 Zero-Config Lightweight Edition)
+# Spotlight Integrate (1.2 Multi-Framework & Reviewed Discovery Edition)
 
 Turn **this** host app into an Agent-ready **Spotlight** frontend with **0 business source edits** and **0 committed generated files**.
 The host application remains the single source of truth for Router, Store, Service, GIS/BIM/3D engines, and permissions.
@@ -22,39 +22,33 @@ The host application remains the single source of truth for Router, Store, Servi
 
 ## Mode 1: `Quick` Integration (Default — 4 Steps)
 
-### Step 1. Install the unified SDK
-Pin `@inupedia/spotlight` to the latest `1.1.x` release:
+### Step 1. Install & Preview with CLI
+Pin `@inupedia/spotlight` to the latest `1.2.x` release and preview minimal patches:
 ```bash
 pnpm add @inupedia/spotlight
+pnpm exec spotlight init --dry-run
+pnpm exec spotlight init --apply
 ```
-*(Only `vue: ^3.4.0 || ^3.5.0` is required; `pinia`, `md-editor-v3`, `pixi.js`, and `@inspira-ui/plugins` are all optional.)*
+*(Vue, React, Pinia, and Vite are all optional peers; Vanilla JS projects install zero framework peers.)*
 
-### Step 2. Add `spotlight()` to `vite.config.ts`
+### Step 2. Verify `vite.config.ts` uses `spotlight({ discovery: "reviewed" })`
 ```ts
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 import spotlight from "@inupedia/spotlight/vite";
 
 export default defineConfig({
-  plugins: [vue(), spotlight()],
+  plugins: [vue(), spotlight({ discovery: "reviewed" })],
 });
 ```
-`spotlight()` automatically:
-- derives `projectId` from `package.json#name` and `frontendBuildId` from `VITE_BUILD_SHA` / mode;
-- builds `virtual:spotlight/catalog` in memory with **HMR** and **5-tier AST side-effect risk filtering** (auto-exposing only `safe_navigation` and `safe_readonly` L2 Store/Service capabilities while holding `uncertain` and blocking `explicit_write` / `high_risk`);
-- wraps every discovered tool handler in **lazy dynamic `() => import(...)`** so host route/GIS/BIM code-splitting is 100% preserved;
-- injects `virtual:spotlight/catalog` automatically into the module calling `createSpotlight(...)` and emits `dist/spotlight-client-manifest.json` on production builds.
+`spotlight({ discovery: "reviewed" })` keeps unreviewed business functions out of the runtime catalog, excludes sensitive env/credential readers (`getEnv`, `getAccessToken`) across all modes, precompiles `.spotlight/skills` & `.inupedia/skills` into zero-YAML `virtual:spotlight/skills`, and preserves lazy route/GIS/BIM code-splitting.
 
-### Step 3. Mount `createSpotlight({ router })` in `src/main.ts`
-```ts
-import { createSpotlight } from "@inupedia/spotlight/vue";
-import "@inupedia/spotlight/style.css";
+### Step 3. Mount with `activation: "on-demand"`
+- **Vue**: `app.use(createSpotlight({ activation: "on-demand" }))` from `@inupedia/spotlight/vue`
+- **React**: `<SpotlightProvider activation="on-demand"><App /></SpotlightProvider>` from `@inupedia/spotlight/react`
+- **Vanilla JS**: `mountSpotlight({ root, projectId, serverUrl: "/spotlight-api", activation: "on-demand" })` from `@inupedia/spotlight/vanilla`
 
-app.use(createSpotlight({ router }));
-```
-`createSpotlight({ router })` defaults to **`mode: "lite"`** (`<= 50 KB gzip`, `<= 30 ms` main-thread init, `0` boot network calls, `0` voice/Live2D/QR overhead), auto-detects or creates Pinia, auto-wires `L0` dynamic router navigation, and auto-attaches `L1` `elementPlusAdapter` (tabs, dialogs, filters, tables, and safe non-gated table row actions via `ep_table_row_action`).
-
-### Step 4. Verify zero-business-diff & build
+### Step 4. Verify & Audit
 ```bash
 npx spotlight verify --zero-business-diff
 ```

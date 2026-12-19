@@ -13,6 +13,11 @@ const stages = [
   { name: "smoke", cmd: "pnpm", args: ["run", "smoke:packages"] },
   { name: "typecheck", cmd: "pnpm", args: ["run", "typecheck"] },
   { name: "unit", cmd: "pnpm", args: ["run", "test:run"] },
+  {
+    name: "isolated-pack",
+    cmd: "node",
+    args: ["scripts/verify-isolated-pack-install.mjs"],
+  },
 ];
 
 function runStage(stage) {

@@ -58,41 +58,44 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
 
-      - name: Publish spotlight-protocol
-        working-directory: packages/spotlight-protocol
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
+      - name: Stage publish all packages under candidate dist-tag (topological order)
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const list = JSON.parse(fs.readFileSync("scripts/release-packages.json", "utf8")).packages;
+            for (const pkg of list) {
+              console.log("Staging candidate:", pkg.name);
+              execFileSync("pnpm", ["publish", "--access", process.env.NPM_PUBLISH_ACCESS || "public", "--tag", "candidate", "--no-git-checks"], {
+                cwd: pkg.dir,
+                stdio: "inherit",
+                env: process.env,
+              });
+            }
+          '
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      - name: Publish spotlight-memory
-        working-directory: packages/spotlight-memory
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
+      - name: Promote all staged packages atomically to target dist-tag
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const version = process.env.RELEASE_VERSION;
+            const targetTag = process.env.RELEASE_DIST_TAG;
+            const list = JSON.parse(fs.readFileSync("scripts/release-packages.json", "utf8")).packages;
+            for (const pkg of list) {
+              console.log(`Promoting ${pkg.name}@${version} -> ${targetTag}`);
+              execFileSync("npm", ["dist-tag", "add", `${pkg.name}@${version}`, targetTag], {
+                stdio: "inherit",
+                env: process.env,
+              });
+            }
+          '
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Publish spotlight-client
-        working-directory: packages/spotlight-client
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Publish spotlight-server
-        working-directory: packages/spotlight-server
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Publish spotlight-vue
-        working-directory: packages/spotlight-vue
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Publish spotlight
-        working-directory: packages/spotlight
-        run: pnpm publish --access "$NPM_PUBLISH_ACCESS" --tag "${{ steps.meta.outputs.dist_tag }}" --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
 
       - name: Log in to GHCR
         uses: docker/login-action@v3

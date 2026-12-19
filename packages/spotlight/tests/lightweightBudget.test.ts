@@ -219,8 +219,20 @@ app.mount("#app");
             replacement: resolve(repoRoot, "packages/spotlight/dist/style.css"),
           },
           {
+            find: "@inupedia/spotlight/core",
+            replacement: resolve(repoRoot, "packages/spotlight/dist/core.js"),
+          },
+          {
             find: "@inupedia/spotlight/vue",
             replacement: resolve(repoRoot, "packages/spotlight/dist/vue.js"),
+          },
+          {
+            find: "@inupedia/spotlight/vanilla",
+            replacement: resolve(repoRoot, "packages/spotlight/dist/vanilla/index.js"),
+          },
+          {
+            find: "@inupedia/spotlight/ui",
+            replacement: resolve(repoRoot, "packages/spotlight/dist/ui.js"),
           },
           {
             find: "@inupedia/spotlight/vite",
@@ -242,6 +254,27 @@ app.mount("#app");
             replacement: resolve(
               repoRoot,
               "packages/spotlight-vue/dist/index.js",
+            ),
+          },
+          {
+            find: "@inupedia/spotlight-client/core",
+            replacement: resolve(
+              repoRoot,
+              "packages/spotlight-client/dist/core.js",
+            ),
+          },
+          {
+            find: "@inupedia/spotlight-client/ui",
+            replacement: resolve(
+              repoRoot,
+              "packages/spotlight-client/dist/ui/index.js",
+            ),
+          },
+          {
+            find: "@inupedia/spotlight-client/adapters",
+            replacement: resolve(
+              repoRoot,
+              "packages/spotlight-client/dist/adapters/index.js",
             ),
           },
           {

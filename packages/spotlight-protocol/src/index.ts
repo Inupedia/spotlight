@@ -10,6 +10,8 @@ export * from "./resources.js";
 export * from "./schema.js";
 export * from "./toolResults.js";
 export * from "./voice.js";
+export * from "./workflows.js";
+export * from "./admin.js";
 
 export type ToolExecutionTarget = "runtime" | "host";
 
@@ -263,6 +265,19 @@ export interface CreateRunRequest {
   clientToolManifest?: FrontendToolManifestV1;
   /** Currently mounted/active tool descriptors (global + active component `useSpotlight()` tools). */
   activeTools?: import("./capabilities.js").FrontendToolDescriptorV1[];
+  /**
+   * Negotiated 1.2 `activeToolRefs` protocol: active tool names snapshot for the current turn.
+   * Mutually exclusive with `activeTools`. Explicit `[]` means zero tools are active.
+   */
+  activeToolNames?: string[];
+  /** Scope identifier for the current turn's active-tool set. */
+  scopeId?: string;
+  /** Monotonic active-tool revision for the current turn (starts at 0). */
+  activeToolRevision?: number;
+  /** Template-constrained dynamic updates (e.g. dynamic route enums). */
+  activeToolUpdates?: import("./capabilities.js").SpotlightActiveToolUpdateV1[];
+  /** Client application instance ID when multiple apps share one browser tab. */
+  instanceId?: string;
   skills?: SpotlightSkill[];
   commandCatalog?: SpotlightCommandCatalog;
   /** Browser build id for memory invalidation (from client manifest). */
@@ -313,6 +328,34 @@ export interface HostToolResultRequest {
    * opened dialog or route mounted component-scoped `useSpotlight()` tools).
    */
   activeTools?: import("./capabilities.js").FrontendToolDescriptorV1[];
+  /** Scope identifier for active-tool synchronization. */
+  scopeId?: string;
+  /** Negotiated 1.2 `activeToolRefs` protocol incremental delta after tool execution. */
+  activeToolDelta?: import("./capabilities.js").SpotlightActiveToolDeltaV1;
+  /** Optional full active-tool name snapshot when replacing or resyncing. */
+  activeToolNames?: string[];
+  /** Monotonic revision associated with `activeToolNames`. */
+  activeToolRevision?: number;
+}
+
+export interface HostToolResultResponse {
+  ok: true;
+  acceptedRevision?: number;
+  idempotent?: boolean;
+}
+
+export interface SpotlightActiveToolsResyncRequest {
+  scopeId: string;
+  baseRevision: number;
+  revision: number;
+  activeToolNames: string[];
+  updates?: import("./capabilities.js").SpotlightActiveToolUpdateV1[];
+}
+
+export interface SpotlightActiveToolsResyncResponse {
+  ok: true;
+  acceptedRevision: number;
+  activeToolNames: string[];
 }
 
 export interface SpotlightUserQuestionAnswerRequest {

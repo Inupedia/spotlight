@@ -137,6 +137,18 @@ export interface CreateSpotlightOptions {
   pinia?: unknown;
   /** UI footprint mode: `"lite"` (default), `"full"`, or `"headless"`. */
   mode?: SpotlightUiMode;
+  /** UI activation strategy: `"on-demand"` (zero UI mount at boot) or `"eager"` (1.1.1 default). */
+  activation?: import("./config.js").SpotlightActivationMode;
+  /** Optional deployment environment ID verified against server. */
+  environmentId?: string;
+  /** Optional tenant ID for cache & storage isolation. */
+  tenantId?: string;
+  /** Optional precompiled skill content digest from `virtual:spotlight/skills`. */
+  skillVersion?: string;
+  /** Legacy compatibility option: wait for ALL barriers after every tool call. */
+  legacyGlobalReadyWait?: boolean;
+  /** Generic quick actions referencing registered tool IDs. */
+  quickActions?: import("./config.js").SpotlightQuickAction[];
   /** Optional feature plugins such as `voicePlugin()` and `avatarPlugin()`. */
   plugins?: SpotlightFeaturePlugin[];
   /** Automatically enable detected safe UI library adapters such as `elementPlusAdapter()` (default: `true`). */
@@ -178,6 +190,8 @@ export interface CreateSpotlightOptions {
 
 interface RouterObserverBucket {
   listeners: Set<() => void>;
+  origAddRoute?: SpotlightRouterLike["addRoute"];
+  origRemoveRoute?: SpotlightRouterLike["removeRoute"];
 }
 
 const instrumentedRouters = new WeakMap<SpotlightRouterLike, RouterObserverBucket>();
@@ -188,7 +202,11 @@ function observeRouterMutations(
 ): () => void {
   let bucket = instrumentedRouters.get(router);
   if (!bucket) {
-    bucket = { listeners: new Set() };
+    bucket = {
+      listeners: new Set(),
+      origAddRoute: router.addRoute,
+      origRemoveRoute: router.removeRoute,
+    };
     instrumentedRouters.set(router, bucket);
 
     const notifyAll = () => {
@@ -234,7 +252,14 @@ function observeRouterMutations(
   }
 
   return () => {
-    bucket?.listeners.delete(onMutated);
+    if (bucket) {
+      bucket.listeners.delete(onMutated);
+      if (bucket.listeners.size === 0) {
+        if (bucket.origAddRoute) router.addRoute = bucket.origAddRoute;
+        if (bucket.origRemoveRoute) router.removeRoute = bucket.origRemoveRoute;
+        instrumentedRouters.delete(router);
+      }
+    }
     removeAfterEach?.();
   };
 }
@@ -433,7 +458,13 @@ function resolveDefaultBuildId(explicit?: string, env?: Record<string, string | 
  */
 export function createSpotlight(
   rawOptions: CreateSpotlightOptions = {},
-): { install(app: any): void; readonly scope: SpotlightScope } {
+): {
+  install(app: any): void;
+  readonly scope: SpotlightScope;
+  open(initialInput?: string): Promise<void>;
+  close(): void;
+  dispose(): void;
+} {
   const options: CreateSpotlightOptions = { ...rawOptions };
   if (Array.isArray(options.plugins)) {
     for (const plugin of options.plugins) {
@@ -460,8 +491,41 @@ export function createSpotlight(
       includeGlobalAutoDiscovered: options.isolateAutoDiscovered !== true,
     });
 
+  const cleanupFns: Array<() => void> = [];
+
+  const open = async (initialInput?: string) => {
+    const ctrl = scope.runtime.shellController as
+      | { open: (q?: string) => Promise<void> }
+      | undefined;
+    await ctrl?.open(initialInput);
+  };
+
+  const close = () => {
+    const ctrl = scope.runtime.shellController as
+      | { close: () => void }
+      | undefined;
+    ctrl?.close();
+  };
+
+  const dispose = () => {
+    const ctrl = scope.runtime.shellController as
+      | { dispose: () => void }
+      | undefined;
+    ctrl?.dispose();
+    for (const fn of cleanupFns.splice(0).reverse()) {
+      try {
+        fn();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  };
+
   return {
     scope,
+    open,
+    close,
+    dispose,
     install(app: any) {
       const resolveStaticTools = (): ClientTool<any, any>[] => {
         if (!options.tools) return [];
@@ -475,6 +539,11 @@ export function createSpotlight(
 
       SpotlightVue.install(app, {
         scope,
+        environmentId: options.environmentId,
+        tenantId: options.tenantId,
+        skillVersion: options.skillVersion,
+        legacyGlobalReadyWait: options.legacyGlobalReadyWait,
+        quickActions: options.quickActions,
         isolateAutoDiscovered: options.isolateAutoDiscovered,
         pageReadyTimeoutMs: options.pageReadyTimeoutMs,
         projectId,
@@ -493,6 +562,7 @@ export function createSpotlight(
         quickPanelActions: options.quickPanelActions,
         getSuggestedQuestions: options.getSuggestedQuestions,
         mode: options.mode,
+        activation: options.activation,
         enabled: options.enabled,
         avatarEnabled: options.avatarEnabled,
         avatar: options.avatar,
@@ -505,10 +575,12 @@ export function createSpotlight(
           ?.$router as SpotlightRouterLike | undefined);
 
       if (resolvedRouter && typeof resolvedRouter.getRoutes === "function") {
-        installDynamicRouterIntegration(
-          resolvedRouter,
-          scope,
-          options.pageReadyTimeoutMs ?? 5_000,
+        cleanupFns.push(
+          installDynamicRouterIntegration(
+            resolvedRouter,
+            scope,
+            options.pageReadyTimeoutMs ?? 5_000,
+          ),
         );
       }
 
@@ -525,10 +597,19 @@ export function createSpotlight(
       }
 
       for (const adapter of effectiveAdapters) {
-        adapter.setup({
+        const adapterCleanup = adapter.setup({
           app: app as App,
           scope,
           router: resolvedRouter,
+        });
+        if (typeof adapterCleanup === "function") {
+          cleanupFns.push(adapterCleanup);
+        }
+      }
+
+      if (typeof app?.onUnmount === "function") {
+        app.onUnmount(() => {
+          dispose();
         });
       }
     },

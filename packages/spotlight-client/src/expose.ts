@@ -10,6 +10,7 @@ import {
   CLIENT_TOOL_META,
   defineTool,
   type ClientTool,
+  type ClientToolEffectOptions,
   type ClientToolExecutionContext,
   type ClientToolSchemaOverride,
 } from "./clientTool.js";
@@ -83,6 +84,10 @@ export interface SpotlightInlineActionDefinition<TInput = any, TOutput = any> {
   deferLoading?: boolean;
   ensure?: () => void | Promise<void>;
   when?: (uiContext: Record<string, unknown>) => boolean;
+  /** Pre-execution readiness requirement(s). */
+  requiresReady?: string | string[];
+  /** Post-execution readiness wait configuration. */
+  effects?: ClientToolEffectOptions;
 }
 
 export type SpotlightActionEntry =
@@ -140,6 +145,8 @@ export function normalizeActionEntry(
     deferLoading: entry.deferLoading,
     ensure: entry.ensure,
     when: entry.when,
+    requiresReady: entry.requiresReady,
+    effects: entry.effects,
     handler: resolvedHandler as (
       input: any,
       ctx?: ClientToolExecutionContext,
@@ -148,10 +155,10 @@ export function normalizeActionEntry(
 }
 
 export function normalizeActionEntries(
-  entries: Record<string, SpotlightActionEntry> | readonly ClientTool<any, any>[],
+  entries: Record<string, SpotlightActionEntry> | readonly ClientTool[],
 ): ClientTool<any, any>[] {
   if (Array.isArray(entries)) {
-    return [...entries];
+    return [...(entries as readonly ClientTool<any, any>[])];
   }
   const out: ClientTool<any, any>[] = [];
   for (const [name, entry] of Object.entries(

@@ -73,6 +73,42 @@ const imports = [
     },
   },
   {
+    id: "@inupedia/spotlight/core",
+    assert(mod) {
+      assertExport(mod, "createSpotlightScope", this.id);
+      assertExport(mod, "executeScopedSpotlightTool", this.id);
+      assertExport(mod, "defineSpotlightBindings", this.id);
+      assertExport(mod, "createSpotlightAppClient", this.id);
+    },
+  },
+  {
+    id: "@inupedia/spotlight/vanilla",
+    assert(mod) {
+      assertExport(mod, "mountSpotlight", this.id);
+      assertExport(mod, "semanticHtmlAdapter", this.id);
+      assertExport(mod, "antDesignAdapter", this.id);
+    },
+  },
+  {
+    id: "@inupedia/spotlight/ui",
+    assert(mod) {
+      assertExport(mod, "mountSpotlightUi", this.id);
+      assertExport(mod, "renderSpotlightUiMarkdown", this.id);
+    },
+  },
+  {
+    id: "@inupedia/spotlight/plugins/voice",
+    assert(mod) {
+      assertExport(mod, "voicePlugin", this.id);
+    },
+  },
+  {
+    id: "@inupedia/spotlight/plugins/avatar",
+    assert(mod) {
+      assertExport(mod, "avatarPlugin", this.id);
+    },
+  },
+  {
     id: "@inupedia/spotlight/node",
     assert(mod) {
       assertExport(mod, "scanProjectCapabilities", this.id);

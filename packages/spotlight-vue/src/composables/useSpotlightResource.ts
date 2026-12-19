@@ -13,6 +13,10 @@ export interface UseSpotlightResourceAction<TItem, TExtra = Record<string, unkno
   description: string;
   /** Optional extra parameters alongside `query`. */
   params?: Record<string, SpotlightParamSpec>;
+  /** Optional confirmation gate for mutating resource actions. */
+  confirm?: boolean;
+  /** Optional authorization re-check invoked right before execution on the resolved item. */
+  authorize?: (item: TItem, input: TExtra & { query: string }) => boolean | Promise<boolean>;
   handler: (item: TItem, input: TExtra & { query: string }) => unknown | Promise<unknown>;
 }
 
@@ -26,6 +30,8 @@ export interface UseSpotlightResourceOptions<TItem> extends UseSpotlightOptions 
   aliases?: keyof TItem | ((item: TItem) => readonly string[]);
   /** Optional availability predicate (e.g. `(cam) => cam.isAvailable`). */
   available?: (item: TItem) => boolean;
+  /** Optional provider-level authorization predicate checked before any action runs. */
+  authorize?: (item: TItem, actionKey: string) => boolean | Promise<boolean>;
   actions?: Record<string, UseSpotlightResourceAction<TItem, any>>;
 }
 
@@ -196,14 +202,17 @@ export function useSpotlightResource<TItem>(
       ? (extraSchema.required as string[])
       : [];
 
+    const confirm = action.confirm === true;
     tools.push(
       defineTool({
         name: toolName,
         description: action.description,
         namespace: safeNs,
-        tier: "navigate",
-        sideEffect: "ui",
-        replayPolicy: "safe",
+        tier: confirm ? "mutate" : "navigate",
+        sideEffect: confirm ? "external" : "ui",
+        replayPolicy: confirm ? "never" : "safe",
+        riskLevel: confirm ? "high" : "low",
+        requiresConfirmation: confirm,
         resource: {
           namespace: safeNs,
           operation: "action",
@@ -258,12 +267,35 @@ export function useSpotlightResource<TItem>(
             };
           }
 
-          const chosen = ranked[0]!.item;
+          // Re-resolve by stable ID before execution to catch deletions/mutations
+          const latestAll = await readItems();
+          const chosen =
+            latestAll.find((item) => item.id === ranked[0]!.item.id) ?? null;
+          if (!chosen) {
+            return {
+              ok: false,
+              code: "RESOURCE_NOT_FOUND",
+              message: `目标${options.description}（${ranked[0]!.item.name}）已不存在或已被移除。`,
+            };
+          }
           if (!chosen.available) {
             return {
               ok: false,
               code: "RESOURCE_UNAVAILABLE",
               message: `“${chosen.name}”当前处于不可用/未接入状态。`,
+              id: chosen.id,
+              name: chosen.name,
+            };
+          }
+          if (
+            (options.authorize &&
+              !(await options.authorize(chosen.raw, actionKey))) ||
+            (action.authorize && !(await action.authorize(chosen.raw, input)))
+          ) {
+            return {
+              ok: false,
+              code: "RESOURCE_FORBIDDEN",
+              message: `当前账号无权对“${chosen.name}”执行此操作。`,
               id: chosen.id,
               name: chosen.name,
             };
@@ -276,5 +308,10 @@ export function useSpotlightResource<TItem>(
     );
   }
 
-  return useSpotlight(tools, { enabled: options.enabled });
+  return useSpotlight(tools, {
+    enabled: options.enabled,
+    requiresReady: options.requiresReady,
+    scope: options.scope,
+    effects: options.effects,
+  });
 }

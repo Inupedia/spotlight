@@ -21,3 +21,8 @@ export * from "./yuxiInterrupts.js";
 export * from "./yuxiStreamTools.js";
 export * from "./voice/config.js";
 export * from "./voiceRemote.js";
+export * from "./activeToolState.js";
+export * from "./workflows/workflowEngine.js";
+export * from "./admin/projectRegistry.js";
+export * from "./admin/adminUiPage.js";
+export * from "./multiProjectServer.js";

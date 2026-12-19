@@ -1,5 +1,6 @@
 import type { SpotlightCommandCatalogVideoChannel } from "@inupedia/spotlight-protocol";
 import { getSpotlightConfig } from "../plugin.js";
+import type { SpotlightScope } from "../runtime/dynamicScope.js";
 import { appendSpotlightProjectQuery } from "./httpConfig.js";
 import { getSpotlightJson } from "./serverJson.js";
 
@@ -11,8 +12,9 @@ export type SpotlightUiPrompts = {
 
 export type SpotlightVideoChannelMeta = SpotlightCommandCatalogVideoChannel;
 
-let uiPromptsCache: SpotlightUiPrompts | null = null;
-let metaInflight: Promise<void> | null = null;
+/** Per-project/server isolated metadata cache (prevents cross-project leakage in 1.2). */
+const uiPromptsCacheByKey = new Map<string, SpotlightUiPrompts>();
+const metaInflightByKey = new Map<string, Promise<void>>();
 
 const DEFAULT_UI_PROMPTS: SpotlightUiPrompts = {
   capabilityHelpPatterns: [],
@@ -21,7 +23,12 @@ const DEFAULT_UI_PROMPTS: SpotlightUiPrompts = {
   },
 };
 
-function asUiPrompts(raw: unknown): SpotlightUiPrompts {
+function cacheKeyForScope(scope?: SpotlightScope): string {
+  const config = getSpotlightConfig(scope);
+  return `${config.serverUrl}::${config.tenantId ?? ""}::${config.projectId}::${config.environmentId ?? ""}`;
+}
+
+function asUiPrompts(raw: unknown, scope?: SpotlightScope): SpotlightUiPrompts {
   const parsed = raw as SpotlightUiPrompts;
   if (
     parsed &&
@@ -31,12 +38,15 @@ function asUiPrompts(raw: unknown): SpotlightUiPrompts {
   ) {
     return parsed;
   }
-  return getSpotlightConfig().uiPromptsFallback ?? DEFAULT_UI_PROMPTS;
+  return getSpotlightConfig(scope).uiPromptsFallback ?? DEFAULT_UI_PROMPTS;
 }
 
-function asVideoChannels(raw: unknown): SpotlightVideoChannelMeta[] {
+function asVideoChannels(
+  raw: unknown,
+  scope?: SpotlightScope,
+): SpotlightVideoChannelMeta[] {
   if (!Array.isArray(raw)) {
-    return getSpotlightConfig().videoChannels ?? [];
+    return getSpotlightConfig(scope).videoChannels ?? [];
   }
   return raw.filter(
     (item): item is SpotlightVideoChannelMeta =>
@@ -48,49 +58,79 @@ function asVideoChannels(raw: unknown): SpotlightVideoChannelMeta[] {
   );
 }
 
-/** Fetch ui-prompts and video-channels; falls back to config when server is unavailable. */
-export async function ensureSpotlightMeta(signal?: AbortSignal): Promise<void> {
-  if (uiPromptsCache) return;
-  if (metaInflight) {
-    await metaInflight;
+/**
+ * Fetch per-project ui-prompts (and video-channels ONLY when media capability is explicitly enabled).
+ * Ordinary applications never issue `/v1/meta/video-channels` requests.
+ */
+export async function ensureSpotlightMeta(
+  signal?: AbortSignal,
+  scope?: SpotlightScope,
+): Promise<void> {
+  const key = cacheKeyForScope(scope);
+  if (uiPromptsCacheByKey.has(key)) return;
+  const inflight = metaInflightByKey.get(key);
+  if (inflight) {
+    await inflight;
     return;
   }
-  metaInflight = (async () => {
-    const config = getSpotlightConfig();
+  const promise = (async () => {
+    const config = getSpotlightConfig(scope);
+    const shouldFetchVideoChannels = Boolean(
+      config.onVideoChannelsLoaded || config.videoChannels?.length,
+    );
     try {
-      const [uiPayload, videoPayload] = await Promise.all([
-        getSpotlightJson<{ prompts: unknown }>(
-          appendSpotlightProjectQuery("/v1/meta/ui-prompts"),
-          signal,
-        ),
-        getSpotlightJson<{ channels: unknown }>(
-          appendSpotlightProjectQuery("/v1/meta/video-channels"),
-          signal,
-        ),
-      ]);
-      uiPromptsCache = asUiPrompts(uiPayload.prompts);
-      config.onVideoChannelsLoaded?.(asVideoChannels(videoPayload.channels));
+      const uiReq = getSpotlightJson<{ prompts: unknown }>(
+        appendSpotlightProjectQuery("/v1/meta/ui-prompts"),
+        signal,
+      );
+      if (shouldFetchVideoChannels) {
+        const [uiPayload, videoPayload] = await Promise.all([
+          uiReq,
+          getSpotlightJson<{ channels: unknown }>(
+            appendSpotlightProjectQuery("/v1/meta/video-channels"),
+            signal,
+          ),
+        ]);
+        uiPromptsCacheByKey.set(key, asUiPrompts(uiPayload.prompts, scope));
+        config.onVideoChannelsLoaded?.(
+          asVideoChannels(videoPayload.channels, scope),
+        );
+      } else {
+        const uiPayload = await uiReq;
+        uiPromptsCacheByKey.set(key, asUiPrompts(uiPayload.prompts, scope));
+      }
     } catch {
-      uiPromptsCache = config.uiPromptsFallback ?? DEFAULT_UI_PROMPTS;
+      uiPromptsCacheByKey.set(
+        key,
+        config.uiPromptsFallback ?? DEFAULT_UI_PROMPTS,
+      );
       if (config.videoChannels?.length) {
         config.onVideoChannelsLoaded?.(config.videoChannels);
       }
     } finally {
-      metaInflight = null;
+      metaInflightByKey.delete(key);
     }
   })();
-  await metaInflight;
+  metaInflightByKey.set(key, promise);
+  await promise;
 }
 
-export function getSpotlightUiPrompts(): SpotlightUiPrompts {
-  return (
-    uiPromptsCache ??
-    getSpotlightConfig().uiPromptsFallback ??
-    DEFAULT_UI_PROMPTS
-  );
+export function getSpotlightUiPrompts(
+  scope?: SpotlightScope,
+): SpotlightUiPrompts {
+  try {
+    const key = cacheKeyForScope(scope);
+    return (
+      uiPromptsCacheByKey.get(key) ??
+      getSpotlightConfig(scope).uiPromptsFallback ??
+      DEFAULT_UI_PROMPTS
+    );
+  } catch {
+    return DEFAULT_UI_PROMPTS;
+  }
 }
 
 export function resetSpotlightMetaCacheForTests(): void {
-  uiPromptsCache = null;
-  metaInflight = null;
+  uiPromptsCacheByKey.clear();
+  metaInflightByKey.clear();
 }

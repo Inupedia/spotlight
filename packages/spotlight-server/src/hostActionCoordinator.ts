@@ -6,9 +6,11 @@ import {
   type AgentUiContext,
   type FrontendToolDescriptorV1,
   type HostToolResultRequest,
+  type SpotlightProjectPolicyV1,
   type SpotlightToolApprovalRequest,
   type SpotlightTurnPolicy,
 } from "@inupedia/spotlight-protocol";
+import type { TurnActiveToolTracker } from "./activeToolState.js";
 import type { HostActionBridge, HostActionCall } from "./contracts.js";
 import type { SpotlightDurableState } from "./durableState.js";
 import { SpotlightPolicyEngine } from "./policy.js";
@@ -34,10 +36,22 @@ export interface PendingHostAction {
 }
 
 export type CompleteHostActionResult =
-  | { ok: true; status: "completed" | "already_denied" }
+  | {
+      ok: true;
+      status: "completed" | "already_denied" | "duplicate";
+      acceptedRevision?: number;
+    }
   | {
       ok: false;
-      code: "CLIENT_TOOL_CALL_NOT_FOUND" | "TOOL_APPROVAL_REQUIRED";
+      code:
+        | "CLIENT_TOOL_CALL_NOT_FOUND"
+        | "TOOL_APPROVAL_REQUIRED"
+        | "ACTIVE_SET_STALE"
+        | "CONFLICTING_DUPLICATE_RESULT"
+        | "UNTRUSTED_TOOL_UPDATE"
+        | "SCOPE_MISMATCH";
+      message?: string;
+      currentRevision?: number;
     };
 
 export type DecideHostApprovalResult =
@@ -92,6 +106,9 @@ export interface HostActionCoordinatorHooks {
   readonly turnPolicy: SpotlightTurnPolicy | undefined;
   readonly trustedTools: ReadonlyMap<string, FrontendToolDescriptorV1>;
   readonly knownTools: Map<string, FrontendToolDescriptorV1>;
+  readonly activeToolTracker?: TurnActiveToolTracker;
+  readonly getProjectPolicy?: () => SpotlightProjectPolicyV1 | undefined;
+  readonly callerRoles?: readonly string[];
   readonly durableState?: SpotlightDurableState;
   /** Defaults to `true` (fail-closed server approval verification). */
   readonly enforceServerApprovals: boolean;
@@ -125,7 +142,15 @@ export class HostActionCoordinator {
     return {
       request: (call) =>
         new Promise<HostToolResultRequest>((resolve, reject) => {
+          if (
+            this.hooks.activeToolTracker &&
+            !this.hooks.activeToolTracker.isActive(call.name)
+          ) {
+            reject(new Error(`TOOL_NOT_ACTIVE: ${call.name}`));
+            return;
+          }
           const descriptor =
+            this.hooks.activeToolTracker?.getActiveDescriptor(call.name) ??
             this.hooks.trustedTools.get(call.name) ??
             this.hooks.knownTools.get(call.name);
           if (!descriptor) {
@@ -135,6 +160,8 @@ export class HostActionCoordinator {
           const decision = this.hooks.policy.evaluate(
             descriptor,
             this.hooks.turnPolicy,
+            this.hooks.getProjectPolicy?.(),
+            this.hooks.callerRoles,
           );
           if (decision.action === "deny") {
             reject(new Error(`TOOL_POLICY_DENIED: ${decision.reason}`));
@@ -272,6 +299,27 @@ export class HostActionCoordinator {
   }
 
   complete(result: HostToolResultRequest): CompleteHostActionResult {
+    if (this.hooks.activeToolTracker) {
+      const idem = this.hooks.activeToolTracker.checkIdempotency(
+        result.correlationId,
+        result,
+      );
+      if (idem.status === "duplicate") {
+        return {
+          ok: true,
+          status: "duplicate",
+          acceptedRevision: idem.acceptedRevision,
+        };
+      }
+      if (idem.status === "conflict") {
+        return {
+          ok: false,
+          code: "CONFLICTING_DUPLICATE_RESULT",
+          message: idem.message,
+        };
+      }
+    }
+
     const entry = this.pending.get(result.correlationId);
     if (!entry) {
       if (
@@ -292,15 +340,81 @@ export class HostActionCoordinator {
     }
 
     let resolvedActiveTools: FrontendToolDescriptorV1[] | undefined;
-    if (Array.isArray(result.activeTools)) {
+    let acceptedRevision: number | undefined;
+
+    if (this.hooks.activeToolTracker && result.activeToolDelta) {
+      const applied = this.hooks.activeToolTracker.applyDelta(
+        result.activeToolDelta,
+        this.hooks.enforceTrustedManifest,
+      );
+      if (!applied.ok) {
+        return {
+          ok: false,
+          code: applied.code,
+          message: applied.message,
+          currentRevision: applied.currentRevision,
+        };
+      }
+      acceptedRevision = applied.acceptedRevision;
+      resolvedActiveTools = applied.activeDescriptors;
+      // Atomically replace knownTools so removed tools immediately disappear!
+      this.hooks.knownTools.clear();
+      for (const tool of resolvedActiveTools) {
+        this.hooks.knownTools.set(tool.name, tool);
+      }
+    } else if (this.hooks.activeToolTracker && Array.isArray(result.activeToolNames)) {
+      const applied = this.hooks.activeToolTracker.replaceSnapshot({
+        scopeId: result.scopeId,
+        baseRevision: this.hooks.activeToolTracker.currentRevision,
+        revision:
+          typeof result.activeToolRevision === "number"
+            ? result.activeToolRevision
+            : this.hooks.activeToolTracker.currentRevision + 1,
+        activeToolNames: result.activeToolNames,
+        enforceTrustedManifest: this.hooks.enforceTrustedManifest,
+      });
+      if (!applied.ok) {
+        return {
+          ok: false,
+          code: applied.code,
+          message: applied.message,
+          currentRevision: applied.currentRevision,
+        };
+      }
+      acceptedRevision = applied.acceptedRevision;
+      resolvedActiveTools = applied.activeDescriptors;
+      this.hooks.knownTools.clear();
+      for (const tool of resolvedActiveTools) {
+        this.hooks.knownTools.set(tool.name, tool);
+      }
+    } else if (Array.isArray(result.activeTools)) {
       resolvedActiveTools = resolveTrustedActiveTools({
         trustedTools: this.hooks.trustedTools,
         activeTools: result.activeTools,
         enforceTrustedManifest: this.hooks.enforceTrustedManifest,
       });
+      // Replace knownTools cleanly so unmounted tools do not linger!
+      this.hooks.knownTools.clear();
       for (const tool of resolvedActiveTools) {
         this.hooks.knownTools.set(tool.name, tool);
       }
+      if (this.hooks.activeToolTracker) {
+        const applied = this.hooks.activeToolTracker.replaceSnapshot({
+          scopeId: result.scopeId,
+          baseRevision: this.hooks.activeToolTracker.currentRevision,
+          revision: this.hooks.activeToolTracker.currentRevision + 1,
+          activeToolNames: resolvedActiveTools.map((t) => t.name),
+          enforceTrustedManifest: false,
+        });
+        if (applied.ok) acceptedRevision = applied.acceptedRevision;
+      }
+    }
+
+    if (this.hooks.activeToolTracker) {
+      acceptedRevision = this.hooks.activeToolTracker.recordCompleted(
+        result.correlationId,
+        result,
+      );
     }
 
     this.pending.delete(result.correlationId);
@@ -337,7 +451,7 @@ export class HostActionCoordinator {
     }
     this.hooks.onResumeRunning();
     entry.resolve(sanitizedResult);
-    return { ok: true, status: "completed" };
+    return { ok: true, status: "completed", acceptedRevision };
   }
 
   cancelAll(reason = "Run cancelled"): void {

@@ -25,12 +25,17 @@ export interface SpotlightResourceAction<
   };
   /** Optional precondition hook executed automatically before the action runs. */
   ensure?: () => void | Promise<void>;
+  /** Optional permission re-check invoked right before action execution on the resolved item. */
+  authorize?: (resource: TResource, params: TParams) => boolean | Promise<boolean>;
+  /** Require user confirmation before running this resource action (for mutating actions). */
+  confirm?: boolean;
+  requiresConfirmation?: boolean;
   handler: (
     resource: TResource,
     params: TParams,
     ctx?: ClientToolExecutionContext,
   ) => unknown | Promise<unknown>;
-  tier?: "observe" | "query" | "navigate";
+  tier?: "observe" | "query" | "navigate" | "mutate";
 }
 
 export interface SpotlightResourceProviderOptions<
@@ -42,6 +47,10 @@ export interface SpotlightResourceProviderOptions<
     input: SpotlightResourceSearchInput,
   ): Promise<SpotlightResourceSearchResult<TResource>>;
   get?(id: string): Promise<TResource | null>;
+  /** Optional availability check (e.g. `product => product.inStock`); unavailable items are blocked before action execution. */
+  available?: (resource: TResource) => boolean;
+  /** Optional provider-level permission check re-evaluated on every action execution. */
+  authorize?: (resource: TResource, action: string) => boolean | Promise<boolean>;
   actions?: Record<string, SpotlightResourceAction<TResource>>;
   /** Defaults to a generated resource Skill. Set false when a richer consumer Skill already exists. */
   skill?:
@@ -176,13 +185,18 @@ export function defineResourceProvider<TResource extends SpotlightResourceRef>(
     const extraProperties = definition.inputSchema?.properties ?? {};
     const extraRequired = definition.inputSchema?.required ?? [];
     const required = Array.from(new Set(["query", ...extraRequired]));
+    const confirm =
+      definition.confirm === true || definition.requiresConfirmation === true;
+    const tier = definition.tier ?? (confirm ? "mutate" : "navigate");
     return defineTool({
       name: toolName,
       description: definition.description,
       namespace,
-      tier: definition.tier ?? "navigate",
-      sideEffect: "ui",
-      replayPolicy: "safe",
+      tier,
+      sideEffect: confirm || tier === "mutate" ? "external" : "ui",
+      replayPolicy: confirm || tier === "mutate" ? "never" : "safe",
+      riskLevel: confirm || tier === "mutate" ? "high" : "low",
+      requiresConfirmation: confirm || tier === "mutate",
       ensure: definition.ensure,
       resource: {
         namespace,
@@ -206,13 +220,41 @@ export function defineResourceProvider<TResource extends SpotlightResourceRef>(
         ctx?: ClientToolExecutionContext,
       ) => {
         const { query, ...extra } = input;
-        const resolved = await resolve(query);
-        if (Object.keys(extraProperties).length === 0 && !ctx) {
-          return (definition.handler as (resource: TResource) => unknown)(
-            resolved,
+        const matched = await resolve(query);
+        // Re-resolve by stable ID before execution to catch deletions/mutations
+        const fresh = options.get ? await options.get(matched.id) : matched;
+        if (!fresh) {
+          throw new Error(
+            `RESOURCE_NOT_FOUND: ${options.namespace}:${matched.id} was removed before execution`,
           );
         }
-        return definition.handler(resolved, extra, ctx);
+        if (
+          fresh.status === "offline" ||
+          (options.available && !options.available(fresh))
+        ) {
+          throw new Error(
+            `RESOURCE_UNAVAILABLE: ${options.namespace}:${fresh.name} (${fresh.id}) is not available`,
+          );
+        }
+        if (options.authorize && !(await options.authorize(fresh, action))) {
+          throw new Error(
+            `RESOURCE_FORBIDDEN: access denied for ${options.namespace}:${fresh.id} action "${action}"`,
+          );
+        }
+        if (
+          definition.authorize &&
+          !(await definition.authorize(fresh, extra))
+        ) {
+          throw new Error(
+            `RESOURCE_FORBIDDEN: access denied for ${options.namespace}:${fresh.id} action "${action}"`,
+          );
+        }
+        if (Object.keys(extraProperties).length === 0 && !ctx) {
+          return (definition.handler as (resource: TResource) => unknown)(
+            fresh,
+          );
+        }
+        return definition.handler(fresh, extra, ctx);
       },
     });
   });
@@ -251,4 +293,120 @@ export function defineResourceProvider<TResource extends SpotlightResourceRef>(
     search: options.search,
     resolve,
   };
+}
+
+export interface SpotlightCollectionResourceAction<TItem> {
+  description: string;
+  toolName?: string;
+  confirm?: boolean;
+  requiresConfirmation?: boolean;
+  tier?: "observe" | "query" | "navigate" | "mutate";
+  ensure?: () => void | Promise<void>;
+  authorize?: (item: TItem) => boolean | Promise<boolean>;
+  handler: (item: TItem, ctx?: ClientToolExecutionContext) => unknown | Promise<unknown>;
+}
+
+export interface CreateCollectionResourceOptions<TItem> {
+  name: string;
+  description?: string;
+  getItems: () => readonly TItem[];
+  key?: keyof TItem | ((item: TItem) => string);
+  label?: keyof TItem | ((item: TItem) => string);
+  aliases?: keyof TItem | ((item: TItem) => string[] | undefined);
+  available?: (item: TItem) => boolean;
+  authorize?: (item: TItem, action: string) => boolean | Promise<boolean>;
+  actions?: Record<string, SpotlightCollectionResourceAction<TItem>>;
+  skill?: SpotlightResourceProviderOptions<SpotlightResourceRef>["skill"];
+}
+
+/**
+ * Shared local-collection Resource builder used by Vue, React, and Vanilla adapters.
+ * Re-resolves by stable ID and re-evaluates `available` / `authorize` right before execution.
+ */
+export function createCollectionResourceProvider<TItem extends Record<string, unknown>>(
+  options: CreateCollectionResourceOptions<TItem>,
+): SpotlightResourceProvider<SpotlightResourceRef & { raw: TItem }> {
+  const getKey = (item: TItem): string => {
+    if (typeof options.key === "function") return String(options.key(item) ?? "");
+    if (options.key) return String(item[options.key] ?? "");
+    return String(item.id ?? item.key ?? item.code ?? item.name ?? "");
+  };
+  const getLabel = (item: TItem): string => {
+    if (typeof options.label === "function") return String(options.label(item) ?? "");
+    if (options.label) return String(item[options.label] ?? "");
+    return String(item.label ?? item.title ?? item.name ?? getKey(item));
+  };
+  const getAliases = (item: TItem): string[] | undefined => {
+    if (typeof options.aliases === "function") return options.aliases(item);
+    if (options.aliases) {
+      const raw = item[options.aliases];
+      return Array.isArray(raw) ? raw.map(String) : undefined;
+    }
+    return Array.isArray(item.aliases) ? item.aliases.map(String) : undefined;
+  };
+  const toRef = (item: TItem): SpotlightResourceRef & { raw: TItem } => {
+    const isAvail = options.available ? options.available(item) : true;
+    return {
+      namespace: toolSafeNamespace(options.name),
+      id: getKey(item),
+      name: getLabel(item),
+      aliases: getAliases(item),
+      status: isAvail ? "online" : "offline",
+      raw: item,
+    };
+  };
+
+  const mappedActions: Record<
+    string,
+    SpotlightResourceAction<SpotlightResourceRef & { raw: TItem }>
+  > = {};
+  for (const [actionName, def] of Object.entries(options.actions ?? {})) {
+    mappedActions[actionName] = {
+      description: def.description,
+      toolName: def.toolName,
+      confirm: def.confirm,
+      requiresConfirmation: def.requiresConfirmation,
+      tier: def.tier,
+      ensure: def.ensure,
+      authorize: def.authorize ? (ref) => def.authorize!(ref.raw) : undefined,
+      handler: (ref, _params, ctx) => def.handler(ref.raw, ctx),
+    };
+  }
+
+  return defineResourceProvider<SpotlightResourceRef & { raw: TItem }>({
+    namespace: options.name,
+    description: options.description ?? options.name,
+    available: options.available ? (ref) => options.available!(ref.raw) : undefined,
+    authorize: options.authorize
+      ? (ref, action) => options.authorize!(ref.raw, action)
+      : undefined,
+    skill: options.skill ?? false,
+    async get(id) {
+      const found = options.getItems().find((item) => getKey(item) === id);
+      return found ? toRef(found) : null;
+    },
+    async search(input) {
+      const q = (input.query ?? "").trim().toLowerCase();
+      const limit = Math.min(Math.max(1, input.limit ?? 20), 100);
+      const refs = options.getItems().map(toRef);
+      const filtered = !q
+        ? refs
+        : refs.filter((ref) => {
+            const hay = [ref.id, ref.name, ...(ref.aliases ?? [])]
+              .join(" ")
+              .toLowerCase();
+            return hay.includes(q);
+          });
+      // Strip raw payload in search response so only minimal ID, name, aliases, status go to LLM
+      return {
+        items: filtered.slice(0, limit).map(({ raw: _raw, ...minimal }) => ({
+          ...minimal,
+          raw: _raw,
+        })),
+        total: filtered.length,
+        hasMore: filtered.length > limit,
+      };
+    },
+    actions: mappedActions,
+  });
 }

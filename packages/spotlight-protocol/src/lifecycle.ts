@@ -20,6 +20,8 @@ export interface SpotlightClientCapabilities {
   itemTypes: SpotlightItem["type"][];
   toolResultSubmission: boolean;
   reconnectFromSequence: boolean;
+  /** Optional 1.2 feature: send active tool name snapshots & incremental deltas instead of full descriptors every turn. */
+  activeToolRefs?: boolean;
 }
 
 export interface SpotlightSkillRegistration {
@@ -37,6 +39,14 @@ export interface SpotlightSkillRegistration {
 export interface SpotlightInitializeRequest {
   protocolVersion: typeof SPOTLIGHT_APP_PROTOCOL_V1;
   projectId: string;
+  /** Optional deployment environment ID verified against server configuration. */
+  environmentId?: string;
+  /** Optional client application instance ID isolating multiple instances on one page. */
+  instanceId?: string;
+  /** Optional content digest of precompiled client skills for cache invalidation. */
+  skillVersion?: string;
+  /** Optional last known project config revision from server. */
+  configRevision?: string;
   clientInfo: SpotlightClientInfo;
   capabilities: SpotlightClientCapabilities;
   toolManifest: FrontendToolManifestV1;
@@ -82,6 +92,10 @@ export interface SpotlightInitializeResponse {
     runtime: "dsh" | "langchain-langgraph";
   };
   projectId: string;
+  /** Authoritative environment ID owned by the server deployment. */
+  environmentId?: string;
+  /** Current published project configuration revision on the server. */
+  configRevision?: string;
   acceptedManifestDigest: string;
   capabilitySession: SpotlightCapabilitySession;
   capabilities: {
@@ -95,6 +109,8 @@ export interface SpotlightInitializeResponse {
     dynamicTools?: true;
     userQuestions?: true;
     actionCards?: true;
+    /** Advertised when the server accepts `activeToolNames` snapshots, `activeToolDelta`, and `/active-tools` resync. */
+    activeToolRefs?: true;
   };
   tools: SpotlightToolRuntimeState[];
   skills: SpotlightSkillRuntimeState[];
@@ -339,7 +355,9 @@ export type SpotlightTurnEvent =
     })
   | (SpotlightEventBase & { type: "ping" });
 
-export function defaultSpotlightClientCapabilities(): SpotlightClientCapabilities {
+export function defaultSpotlightClientCapabilities(options?: {
+  activeToolRefs?: boolean;
+}): SpotlightClientCapabilities {
   return {
     transports: ["sse"],
     itemTypes: [
@@ -356,5 +374,6 @@ export function defaultSpotlightClientCapabilities(): SpotlightClientCapabilitie
     ],
     toolResultSubmission: true,
     reconnectFromSequence: true,
+    ...(options?.activeToolRefs ? { activeToolRefs: true } : {}),
   };
 }

@@ -7,9 +7,11 @@ import type {
   FrontendToolDescriptorV1,
   HostToolProgressRequest,
   HostToolResultRequest,
+  SpotlightActiveToolsResyncRequest,
   SpotlightInitializeRequest,
   SpotlightInitializeResponse,
   SpotlightCapabilitySession,
+  SpotlightProjectRevisionV1,
   SpotlightSkillRegistration,
   SpotlightThreadStartRequest,
   SpotlightToolApprovalRequest,
@@ -82,6 +84,10 @@ export interface BuildServerOptions {
   rateLimitMaxRequests?: number;
   /** Optional project-specific Fastify route extension hook. */
   projectRoutes?: ProjectPack["registerRoutes"];
+  /** Authoritative deployment environment ID verified on initialize/requests (T15). */
+  environmentId?: string;
+  /** Optional dynamic active project revision resolver (multi-project mode). */
+  getActiveProjectConfig?: () => SpotlightProjectRevisionV1 | null;
 }
 
 function startSse(reply: FastifyReply): void {
@@ -158,6 +164,10 @@ function initializeResponse(
       runtime: "dsh",
     },
     projectId: options.projectId,
+    ...(options.environmentId ? { environmentId: options.environmentId } : {}),
+    ...(options.getActiveProjectConfig?.()
+      ? { configRevision: String(options.getActiveProjectConfig()!.revision) }
+      : {}),
     acceptedManifestDigest: request.toolManifest.manifestDigest,
     capabilitySession,
     capabilities: {
@@ -171,6 +181,7 @@ function initializeResponse(
       dynamicTools: true,
       userQuestions: true,
       actionCards: true,
+      activeToolRefs: true,
     },
     tools,
     skills,
@@ -751,6 +762,18 @@ export async function buildServer(options: BuildServerOptions) {
           },
         });
       }
+      if (
+        options.environmentId &&
+        body.environmentId &&
+        body.environmentId !== options.environmentId
+      ) {
+        return reply.status(403).send({
+          error: {
+            code: "PROJECT_ENV_MISMATCH",
+            message: `Environment "${body.environmentId}" does not match server "${options.environmentId}"`,
+          },
+        });
+      }
       if (body.toolManifest?.projectId !== options.projectId) {
         return reply.status(400).send({
           error: {
@@ -914,6 +937,17 @@ export async function buildServer(options: BuildServerOptions) {
           error: {
             code: "PROJECT_FORBIDDEN",
             message: "Project is not loaded",
+          },
+        });
+      }
+      if (
+        Array.isArray(body.activeTools) &&
+        Array.isArray(body.activeToolNames)
+      ) {
+        return reply.status(400).send({
+          error: {
+            code: "BAD_REQUEST",
+            message: "activeTools and activeToolNames are mutually exclusive",
           },
         });
       }
@@ -1129,13 +1163,47 @@ export async function buildServer(options: BuildServerOptions) {
             request.params.turnId,
             request.body,
           );
-          if (outcome.ok) return { ok: true };
+          if (outcome.ok) {
+            return {
+              ok: true,
+              ...(typeof outcome.acceptedRevision === "number"
+                ? { acceptedRevision: outcome.acceptedRevision }
+                : {}),
+              ...(outcome.status === "duplicate" ? { idempotent: true } : {}),
+            };
+          }
           if (outcome.code === "TOOL_APPROVAL_REQUIRED") {
             return reply.status(403).send({
               error: {
                 code: "TOOL_APPROVAL_REQUIRED",
                 message:
                   "Tool requires explicit server approval before results are accepted",
+              },
+            });
+          }
+          if (
+            outcome.code === "ACTIVE_SET_STALE" ||
+            outcome.code === "CONFLICTING_DUPLICATE_RESULT"
+          ) {
+            return reply.status(409).send({
+              error: {
+                code: outcome.code,
+                message: outcome.message ?? outcome.code,
+                details:
+                  typeof outcome.currentRevision === "number"
+                    ? { currentRevision: outcome.currentRevision }
+                    : undefined,
+              },
+            });
+          }
+          if (
+            outcome.code === "UNTRUSTED_TOOL_UPDATE" ||
+            outcome.code === "SCOPE_MISMATCH"
+          ) {
+            return reply.status(403).send({
+              error: {
+                code: outcome.code,
+                message: outcome.message ?? outcome.code,
               },
             });
           }
@@ -1176,6 +1244,49 @@ export async function buildServer(options: BuildServerOptions) {
       }
     },
   );
+
+  app.post<{
+    Params: { turnId: string };
+    Body: SpotlightActiveToolsResyncRequest;
+  }>("/v1/turns/:turnId/active-tools", async (request, reply) => {
+    const body = request.body;
+    if (
+      !body ||
+      typeof body.scopeId !== "string" ||
+      !Array.isArray(body.activeToolNames) ||
+      typeof body.baseRevision !== "number" ||
+      typeof body.revision !== "number"
+    ) {
+      return reply.status(400).send({
+        error: {
+          code: "BAD_REQUEST",
+          message:
+            "scopeId, baseRevision, revision, and activeToolNames are required",
+        },
+      });
+    }
+    const res = options.runManager.resyncActiveTools?.(
+      request.params.turnId,
+      body,
+    );
+    if (!res) {
+      return reply.status(404).send({ error: { code: "TURN_NOT_FOUND" } });
+    }
+    if (!res.ok) {
+      return reply.status(res.code === "ACTIVE_SET_STALE" ? 409 : 403).send({
+        error: {
+          code: res.code,
+          message: res.message,
+          details: { currentRevision: res.currentRevision },
+        },
+      });
+    }
+    return {
+      ok: true,
+      acceptedRevision: res.acceptedRevision,
+      activeToolNames: res.activeDescriptors.map((d) => d.name).sort(),
+    };
+  });
 
   app.post<{
     Params: { turnId: string };
@@ -1245,6 +1356,17 @@ export async function buildServer(options: BuildServerOptions) {
           error: {
             code: "PROJECT_FORBIDDEN",
             message: "Project is not loaded",
+          },
+        });
+      }
+      if (
+        Array.isArray(body.activeTools) &&
+        Array.isArray(body.activeToolNames)
+      ) {
+        return reply.status(400).send({
+          error: {
+            code: "BAD_REQUEST",
+            message: "activeTools and activeToolNames are mutually exclusive",
           },
         });
       }

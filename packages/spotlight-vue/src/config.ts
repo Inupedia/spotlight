@@ -13,13 +13,33 @@ import type { SpotlightUiPrompts } from "./remote/meta.js";
 import type { SpotlightScope } from "./runtime/dynamicScope.js";
 import type { ToolResult } from "./types/toolResult.js";
 
+export interface SpotlightQuickAction {
+  id: string;
+  label: string;
+  /** Registered tool name executed through the standard authorization & approval pipeline. */
+  toolId: string;
+  args?: Record<string, unknown>;
+}
+
+export type SpotlightActivationMode = "on-demand" | "eager";
+
 export type SpotlightConfig = SpotlightClientConfig & {
   /** Optional explicit runtime scope for multi-instance isolation. */
   scope?: SpotlightScope;
+  /** Optional deployment environment ID verified against server. */
+  environmentId?: string;
+  /** Optional tenant ID for cache & storage isolation. */
+  tenantId?: string;
+  /** Optional precompiled skill content digest from `virtual:spotlight/skills`. */
+  skillVersion?: string;
   /** When true, do not inherit global static `@spotlight` tools into this instance. */
   isolateAutoDiscovered?: boolean;
   /** Max time (ms) to wait for `useSpotlightReady` barriers after navigation/tool calls. Defaults to 5000ms. */
   pageReadyTimeoutMs?: number;
+  /** Legacy compatibility option: wait for ALL barriers after every tool call (1.1.1 behavior). Default false in 1.2. */
+  legacyGlobalReadyWait?: boolean;
+  /** Generic quick actions referencing registered tool IDs. */
+  quickActions?: SpotlightQuickAction[];
   /** Browser tools registered with defineClientTool(). */
   tools?: ClientTool[] | (() => ClientTool[]);
   /** Large dynamic business catalogs exposed through generated Resource Tools. */
@@ -94,6 +114,12 @@ export type SpotlightVueUiOptions = {
    * - `"headless"`: capability registry, context, router sync, and protocol client with zero mounted UI.
    */
   mode?: SpotlightUiMode;
+  /**
+   * UI activation strategy:
+   * - `"on-demand"` (recommended in 1.2): zero UI chunks mounted at boot; loads on first hotkey/open() call.
+   * - `"eager"` (1.1.1 default compatibility): mounts UI shell immediately on plugin install.
+   */
+  activation?: SpotlightActivationMode;
   /** Mount command panel + thinking UI (default: true; `false` is equivalent to `mode: "headless"`). */
   enabled?: boolean;
   /** Enable digital-human overlay, ⌘/Ctrl+L, and answer TTS (default: false). */

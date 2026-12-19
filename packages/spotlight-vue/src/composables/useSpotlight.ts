@@ -14,35 +14,40 @@ import {
   getClientToolDescriptor,
   normalizeActionEntries,
   type ClientTool,
+  type ClientToolEffectOptions,
   type SpotlightActionEntry,
-} from "@inupedia/spotlight-client";
+  type SpotlightReadySource,
+} from "@inupedia/spotlight-client/core";
 import {
-  registerDynamicTools,
   resolveCurrentSpotlightScope,
   type SpotlightScope,
 } from "../runtime/dynamicScope.js";
 
 export interface UseSpotlightOptions {
   /**
-   * Optional reactive condition controlling whether these tools are currently
-   * mounted in the agent's active tool scope (e.g. `() => dialogVisible.value`
-   * or `() => sceneStore.level === 3`).
+   * Optional reactive condition controlling whether this group (tools, context, ready signals)
+   * is currently active in the agent's scope.
    */
   enabled?: boolean | Ref<boolean> | (() => boolean);
+  /** Named JSON context projections active while this component/group is mounted & enabled. */
+  context?: Record<string, () => unknown>;
+  /** Named ready signals registered while this component/group is mounted & enabled. */
+  ready?: Record<string, SpotlightReadySource>;
   /**
-   * Optional `useSpotlightReady` barrier label(s) this tool group depends on.
-   * While a required barrier is unready/timed-out, these tools are withheld from `activeTools`
-   * (and return `{ status: "not_ready", timedOut }` if invoked directly) while other ready
-   * tools continue working normally.
+   * Pre-execution readiness requirement(s). Tools in this group are withheld from activeTools
+   * until all listed ready conditions resolve true.
    */
   requiresReady?: string | string[];
+  /**
+   * Post-execution effect wait declarations keyed by tool name in this group
+   * (e.g. `{ openTicket: { waitFor: ["detail"], timeoutMs: 4000 } }`).
+   */
+  effects?: Record<string, ClientToolEffectOptions>;
   /** Optional explicit SpotlightScope override for multi-instance hosts. */
   scope?: SpotlightScope;
 }
 
-function readEnabled(
-  enabled: UseSpotlightOptions["enabled"],
-): boolean {
+function readEnabled(enabled: UseSpotlightOptions["enabled"]): boolean {
   if (enabled === undefined) return true;
   if (typeof enabled === "function") return Boolean(enabled());
   if (isRef(enabled)) return Boolean(enabled.value);
@@ -50,13 +55,11 @@ function readEnabled(
 }
 
 /**
- * Register component-scoped or state-scoped browser tools into Spotlight.
+ * Register component-scoped or state-scoped browser actions, context projections,
+ * ready signals, and post-action effects into Spotlight.
  *
- * - Inside a Vue component: tools automatically mount on `onMounted` / `onActivated`
- *   and unmount on `onDeactivated` / `onUnmounted` (full `<KeepAlive>` support).
- * - With `options.enabled`: tools dynamically appear/disappear synchronously whenever
- *   the reactive predicate flips, so multi-step DSH turns immediately discover newly
- *   unlocked sub-scene or dialog tools on the very next step.
+ * First argument is ALWAYS the action map/array so tools literally named `"actions"`
+ * or `"resources"` never collide with configuration options.
  */
 export function useSpotlight(
   actions: Record<string, SpotlightActionEntry> | readonly ClientTool<any, any>[],
@@ -95,6 +98,8 @@ export function useSpotlight(
             deferLoading: desc.deferLoading,
             ensure: meta.ensure,
             when: meta.when,
+            requiresReady: meta.requiresReady,
+            effects: meta.effects,
             handler: async (input, ctx) => {
               const unready = requiredBarriers.filter(
                 (label) => !scope.isBarrierReadySync(label),
@@ -119,8 +124,12 @@ export function useSpotlight(
   const syncRegistration = () => {
     const shouldMount = componentActive && readEnabled(options.enabled);
     if (shouldMount && !unregister) {
-      unregister = scope.registerTools(tools, {
+      unregister = scope.registerActionGroup(tools, {
+        enabled: () => componentActive && readEnabled(options.enabled),
+        context: options.context,
+        ready: options.ready,
         requiresReady: options.requiresReady,
+        effects: options.effects,
       });
     } else if (!shouldMount && unregister) {
       unregister();

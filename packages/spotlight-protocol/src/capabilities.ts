@@ -4,14 +4,58 @@ export const SPOTLIGHT_CAPABILITY_PROTOCOL_V1 =
 export const CAPABILITY_ERROR_CODES_V1 = [
   "PROTOCOL_VERSION_UNSUPPORTED",
   "PROJECT_FORBIDDEN",
+  "PROJECT_ENV_MISMATCH",
   "TOOL_NOT_REGISTERED",
+  "TOOL_NOT_ACTIVE",
   "TOOL_INPUT_INVALID",
   "TOOL_OUTPUT_INVALID",
   "TOOL_TIER_UNSUPPORTED",
   "RESOURCE_MIME_UNSUPPORTED",
   "HOST_OFFLINE",
   "HOST_ACTION_TIMEOUT",
+  "ACTIVE_SET_STALE",
+  "CAPABILITY_SESSION_EXPIRED",
+  "APPROVAL_REQUIRED",
+  "APPROVAL_MISMATCH",
+  "NOT_READY",
+  "WORKFLOW_REJECTED",
 ] as const;
+
+export type SpotlightDiagnosticSeverity = "info" | "warn" | "error";
+
+export interface SpotlightDiagnosticV1 {
+  code: string;
+  severity: SpotlightDiagnosticSeverity;
+  source: string;
+  reason: string;
+  remedy?: string;
+  details?: Record<string, unknown>;
+}
+
+/**
+ * Restricted dynamic update for an already trusted tool descriptor template
+ * (e.g. dynamic route enum changes). Clients may never loosen risk, confirmation,
+ * replay policy, or inject unknown tools via updates.
+ */
+export interface SpotlightActiveToolUpdateV1 {
+  name: string;
+  description?: string;
+  /** Allowed enum updates for specific top-level string/number/boolean properties. */
+  inputSchemaEnumUpdates?: Record<
+    string,
+    readonly (string | number | boolean)[]
+  >;
+}
+
+/** Incremental active-tool diff piggybacked on a tool result when `activeToolRefs` is negotiated. */
+export interface SpotlightActiveToolDeltaV1 {
+  scopeId: string;
+  baseRevision: number;
+  revision: number;
+  add?: string[];
+  remove?: string[];
+  updates?: SpotlightActiveToolUpdateV1[];
+}
 
 export type CapabilityErrorCodeV1 = (typeof CAPABILITY_ERROR_CODES_V1)[number];
 export type JsonSchemaV1 = Record<string, unknown>;

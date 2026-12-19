@@ -7,6 +7,8 @@ import {
   type HostToolResultRequest,
   type SpotlightActionCardAction,
   type SpotlightActiveRun,
+  type SpotlightActiveToolsResyncRequest,
+  type SpotlightProjectPolicyV1,
   type SpotlightRunStatus,
   type SpotlightRunSummary,
   type SpotlightToolApprovalRequest,
@@ -16,6 +18,10 @@ import {
   type SpotlightUserQuestionPrompt,
   type ToolTraceEvent,
 } from "@inupedia/spotlight-protocol";
+import {
+  TurnActiveToolTracker,
+  type ActiveToolMutationResult,
+} from "./activeToolState.js";
 import type {
   HostActionCall,
   ProjectPack,
@@ -199,6 +205,7 @@ interface RunState {
   request: RunRequest;
   trustedTools: ReadonlyMap<string, FrontendToolDescriptorV1>;
   knownTools: Map<string, FrontendToolDescriptorV1>;
+  activeToolTracker: TurnActiveToolTracker;
   events: SpotlightServerRunEvent[];
   turnEvents: SpotlightTurnEvent[];
   projector: SpotlightLifecycleProjector;
@@ -257,6 +264,8 @@ export interface RunManagerOptions {
    * and `enforceTrustedManifest` defaults to `true`.
    */
   trustedToolManifest?: RunContext["request"]["clientToolManifest"];
+  /** Optional dynamic project policy getter for emergency disable & role-based overrides (T17/T18). */
+  getProjectPolicy?: () => SpotlightProjectPolicyV1 | undefined;
   /**
    * When true, reject any runtime `activeTools` entry not declared in the trusted manifest
    * (including rejecting all dynamic tools when the trusted manifest is empty).
@@ -534,7 +543,7 @@ export class RunManager {
       });
     }
 
-    const knownTools = new Map<string, FrontendToolDescriptorV1>(trustedTools);
+    const knownTools = new Map<string, FrontendToolDescriptorV1>();
     let sanitizedInitialActive: FrontendToolDescriptorV1[] | undefined;
     if (Array.isArray(request.activeTools)) {
       sanitizedInitialActive = resolveTrustedActiveTools({
@@ -542,9 +551,21 @@ export class RunManager {
         activeTools: request.activeTools,
         enforceTrustedManifest,
       });
-      for (const tool of sanitizedInitialActive) {
-        knownTools.set(tool.name, tool);
-      }
+    }
+
+    const activeToolTracker = new TurnActiveToolTracker({
+      scopeId: request.scopeId,
+      initialRevision: request.activeToolRevision ?? 0,
+      trustedCatalog: trustedTools,
+      initialActiveNames: request.activeToolNames,
+      initialActiveDescriptors: sanitizedInitialActive,
+      initialUpdates: request.activeToolUpdates,
+      enforceTrustedManifest,
+    });
+
+    const initialActiveDescriptors = activeToolTracker.listActiveDescriptors();
+    for (const tool of initialActiveDescriptors) {
+      knownTools.set(tool.name, tool);
     }
 
     const sanitizedRequest: RunRequest = {
@@ -552,7 +573,9 @@ export class RunManager {
       ...(serverPinnedManifest
         ? { clientToolManifest: serverPinnedManifest }
         : {}),
-      ...(sanitizedInitialActive ? { activeTools: sanitizedInitialActive } : {}),
+      ...(request.activeToolNames !== undefined || sanitizedInitialActive !== undefined
+        ? { activeTools: initialActiveDescriptors }
+        : {}),
     };
 
     const contextChars =
@@ -571,6 +594,9 @@ export class RunManager {
       turnPolicy: sanitizedRequest.policy,
       trustedTools,
       knownTools,
+      activeToolTracker,
+      getProjectPolicy: this.options.getProjectPolicy,
+      callerRoles: sanitizedRequest.auth?.roles,
       durableState: this.options.durableState,
       enforceServerApprovals: this.isServerApprovalsEnforced(),
       enforceTrustedManifest,
@@ -632,6 +658,7 @@ export class RunManager {
       request: sanitizedRequest,
       trustedTools,
       knownTools,
+      activeToolTracker,
       events: [],
       turnEvents: [startEvent],
       projector,
@@ -924,6 +951,29 @@ export class RunManager {
       return { ok: false, code: "CLIENT_TOOL_CALL_NOT_FOUND" };
     }
     return run.hostCoordinator.complete(result);
+  }
+
+  resyncActiveTools(
+    runId: string,
+    req: SpotlightActiveToolsResyncRequest,
+  ): ActiveToolMutationResult | null {
+    const run = this.runs.get(runId);
+    if (!run) return null;
+    const outcome = run.activeToolTracker.replaceSnapshot({
+      scopeId: req.scopeId,
+      baseRevision: req.baseRevision,
+      revision: req.revision,
+      activeToolNames: req.activeToolNames,
+      updates: req.updates,
+      enforceTrustedManifest: this.isTrustedManifestEnforced(),
+    });
+    if (outcome.ok) {
+      run.knownTools.clear();
+      for (const tool of outcome.activeDescriptors) {
+        run.knownTools.set(tool.name, tool);
+      }
+    }
+    return outcome;
   }
 
   completeHostAction(runId: string, result: HostToolResultRequest): boolean {

@@ -1,6 +1,6 @@
 {
   "name": "@inupedia/spotlight",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Unified L0-L3 progressive frontend SDK for Inupedia Spotlight 1.0",
   "type": "module",
   "license": "MIT",
@@ -13,9 +13,33 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js"
+    },
     "./vue": {
       "types": "./dist/vue.d.ts",
       "import": "./dist/vue.js"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "import": "./dist/react/index.js"
+    },
+    "./vanilla": {
+      "types": "./dist/vanilla/index.d.ts",
+      "import": "./dist/vanilla/index.js"
+    },
+    "./ui": {
+      "types": "./dist/ui.d.ts",
+      "import": "./dist/ui.js"
+    },
+    "./plugins/voice": {
+      "types": "./dist/plugins/voice.d.ts",
+      "import": "./dist/plugins/voice.js"
+    },
+    "./plugins/avatar": {
+      "types": "./dist/plugins/avatar.d.ts",
+      "import": "./dist/plugins/avatar.js"
     },
     "./vite": {
       "types": "./dist/vite.d.ts",
@@ -58,11 +82,19 @@
   },
   "peerDependencies": {
     "pinia": "^2.1.0 || ^3.0.0",
+    "react": "^18.0.0 || ^19.0.0",
+    "react-dom": "^18.0.0 || ^19.0.0",
     "vite": "^5.0.0 || ^6.0.0 || ^7.0.0",
     "vue": "^3.4.0 || ^3.5.0"
   },
   "peerDependenciesMeta": {
     "pinia": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
       "optional": true
     },
     "vite": {
@@ -74,6 +106,11 @@
   },
   "devDependencies": {
     "@types/node": "^24.10.1",
+    "@types/react": "19.1.2",
+    "@types/react-dom": "19.1.2",
+    "jsdom": "27.4.0",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
     "typescript": "^5.9.3",
     "vitest": "^4.0.18",
     "vue": "^3.5.13"

@@ -205,19 +205,24 @@ export const SpotlightVue = {
       apiKey: config.apiKey,
       getAuthToken: config.getAuthToken,
       projectId: config.projectId,
+      environmentId: config.environmentId,
+      tenantId: config.tenantId,
+      skillVersion: config.skillVersion,
+      instanceId: scope.id,
+      subjectId: () => config.getMemorySubjectId?.() ?? undefined,
+      scope,
+      activeToolRefs: true,
+      legacyGlobalReadyWait: config.legacyGlobalReadyWait,
       clientInfo: {
         name: "spotlight-vue",
         title: "Spotlight Vue",
-        version: "1.0.0",
+        version: "1.2.0",
       },
       toolManifest: () =>
-        createClientToolManifest({
+        scope.getOrCreateManifest({
           projectId: config.projectId,
           frontendBuildId,
-          tools: collectAllActiveTools(
-            resolveConfiguredStaticTools(config),
-            scope,
-          ),
+          configuredTools: resolveConfiguredStaticTools(config),
         }),
       skills: () => {
         const resolvedResources =

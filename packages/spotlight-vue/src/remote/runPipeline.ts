@@ -1,4 +1,7 @@
-import { executeSpotlightTurnStream } from "@inupedia/spotlight-client";
+import {
+  computeActiveToolDelta,
+  executeSpotlightTurnStream,
+} from "@inupedia/spotlight-client";
 import type {
   HostToolEffect,
   SpotlightMemoryDecision,
@@ -952,9 +955,25 @@ export async function runRemoteSpotlightPipeline(
       sideEffectByName: sideEffectMap,
     };
     const client = getSpotlightAppClient(scope);
-  const session = useAgentSessionStore();
-  const thread = await client.startThread(session.sessionId, signal);
-  const turn = await client.startTurn(thread.id, payload, signal);
+    const session = useAgentSessionStore();
+    const thread = await client.startThread(session.sessionId, signal);
+    const useDeltaProtocol = client.supportsActiveToolRefs;
+    let activeToolRevision = 0;
+    let activeNameSet = new Set((payload.activeTools ?? []).map((t) => t.name));
+
+    const startPayload = useDeltaProtocol
+      ? (() => {
+          const { activeTools: _omitFull, ...rest } = payload;
+          return {
+            ...rest,
+            scopeId: scope.id,
+            activeToolNames: [...activeNameSet].sort(),
+            activeToolRevision: 0,
+          };
+        })()
+      : payload;
+
+    const turn = await client.startTurn(thread.id, startPayload, signal);
   if (signal) {
     activeRunBySignal.set(signal, turn.id);
     signal.addEventListener(
@@ -1111,13 +1130,30 @@ export async function runRemoteSpotlightPipeline(
         trace: res.trace,
       };
     },
-    afterToolExecuted: async ({ signal: runSig }) => {
+    afterToolExecuted: async ({ item, signal: runSig }) => {
       await nextTick();
       const currentConfig = getSpotlightConfig(scope);
-      const readiness = await scope.waitForReady({
-        timeoutMs: currentConfig.pageReadyTimeoutMs ?? 5_000,
-        signal: runSig,
-      });
+      const staticTools = resolveConfiguredStaticTools(currentConfig);
+      const toolEffects = scope.toolEffects.get(item.tool);
+      const waitForList = toolEffects?.waitFor ?? [];
+      let readiness = {
+        ready: true,
+        status: "ready" as "ready" | "not_ready",
+        timedOut: [] as string[],
+        elapsedMs: 0,
+      };
+      if (waitForList.length > 0) {
+        readiness = await scope.waitForConditions(waitForList, {
+          timeoutMs:
+            toolEffects?.timeoutMs ?? currentConfig.pageReadyTimeoutMs ?? 5_000,
+          signal: runSig,
+        });
+      } else if (currentConfig.legacyGlobalReadyWait === true) {
+        readiness = await scope.waitForReady({
+          timeoutMs: currentConfig.pageReadyTimeoutMs ?? 5_000,
+          signal: runSig,
+        });
+      }
       const rawUiContext = composeEffectiveUiContext(
         currentConfig.getUiContext,
         scope,
@@ -1133,13 +1169,35 @@ export async function runRemoteSpotlightPipeline(
           } as typeof rawUiContext)
         : rawUiContext;
       const nextActiveTools = collectActiveToolDescriptors(
-        resolveConfiguredStaticTools(currentConfig),
+        staticTools,
         (nextUiContext ?? {}) as Record<string, unknown>,
         scope,
       );
       for (const tool of nextActiveTools) {
         allowedHostNames.add(tool.name);
         sideEffectMap.set(tool.name, tool.sideEffect);
+      }
+      if (useDeltaProtocol) {
+        const nextNameSet = new Set(nextActiveTools.map((t) => t.name));
+        const delta = computeActiveToolDelta({
+          scopeId: scope.id,
+          previousNames: activeNameSet,
+          nextNames: nextNameSet,
+          baseRevision: activeToolRevision,
+        });
+        if (delta) {
+          activeToolRevision = delta.revision;
+          activeNameSet = nextNameSet;
+          return {
+            uiContext: nextUiContext,
+            scopeId: scope.id,
+            activeToolDelta: delta,
+          };
+        }
+        return {
+          uiContext: nextUiContext,
+          scopeId: scope.id,
+        };
       }
       const nextSignature = computeToolDescriptorsSignature(nextActiveTools);
       const toolsChanged = nextSignature !== lastSentToolsSignature;

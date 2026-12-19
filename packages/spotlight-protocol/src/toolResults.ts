@@ -41,6 +41,34 @@ export function isSpotlightToolResultEnvelope(
   );
 }
 
+export interface SpotlightNotReadyDetails {
+  conditionName: string;
+  elapsedMs: number;
+  actionDispatched: boolean;
+  phase?: "requiresReady" | "waitFor";
+}
+
+export function createNotReadyToolFailure(
+  details: SpotlightNotReadyDetails,
+  message?: string,
+): SpotlightToolFailure {
+  return {
+    success: false,
+    error: {
+      code: "not_ready",
+      message:
+        message ??
+        `Spotlight condition "${details.conditionName}" was not ready within ${details.elapsedMs}ms.${
+          details.actionDispatched
+            ? " The action was already dispatched; do not automatically retry."
+            : ""
+        }`,
+      retryable: false,
+      details: { ...details },
+    },
+  };
+}
+
 export function normalizeSpotlightToolOutput<T>(
   value: T | SpotlightToolResultEnvelope<T>,
 ): SpotlightToolResultEnvelope<T> {

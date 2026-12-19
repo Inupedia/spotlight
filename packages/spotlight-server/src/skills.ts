@@ -95,3 +95,32 @@ export function prepareRunSkills(
   }
   return result;
 }
+
+/**
+ * Merges server-managed project Skills with client-submitted Skills (T18).
+ * Server-owned definitions ALWAYS take precedence by normalized name so
+ * client requests cannot override or tamper with published project Skills per Turn.
+ */
+export function mergeProjectAndClientSkills(
+  projectSkills: readonly SpotlightSkill[] | undefined,
+  clientSkills: readonly SpotlightSkill[] | undefined,
+): SpotlightSkill[] {
+  const normalize = (name: string) =>
+    name.trim().toLowerCase().replace(/[\s_]+/gu, "-");
+  const merged: SpotlightSkill[] = [];
+  const lockedNames = new Set<string>();
+
+  for (const skill of projectSkills ?? []) {
+    const key = normalize(skill.name);
+    if (!key || lockedNames.has(key)) continue;
+    lockedNames.add(key);
+    merged.push(skill);
+  }
+  for (const skill of clientSkills ?? []) {
+    const key = normalize(skill.name);
+    if (!key || lockedNames.has(key)) continue;
+    lockedNames.add(key);
+    merged.push(skill);
+  }
+  return merged;
+}

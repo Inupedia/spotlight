@@ -1,6 +1,7 @@
 import type {
   HostToolProgressRequest,
   HostToolResultRequest,
+  HostToolResultResponse,
   SpotlightItem,
   SpotlightToolApprovalRequest,
   SpotlightToolApprovalResponse,
@@ -24,6 +25,10 @@ export interface SpotlightTurnDriverToolResult {
   trace?: HostToolResultRequest["trace"];
   uiContext?: HostToolResultRequest["uiContext"];
   activeTools?: HostToolResultRequest["activeTools"];
+  scopeId?: HostToolResultRequest["scopeId"];
+  activeToolDelta?: HostToolResultRequest["activeToolDelta"];
+  activeToolNames?: HostToolResultRequest["activeToolNames"];
+  activeToolRevision?: HostToolResultRequest["activeToolRevision"];
 }
 
 export interface SpotlightApprovalDecision {
@@ -57,10 +62,31 @@ export interface ExecuteSpotlightTurnStreamOptions {
     result: SpotlightTurnDriverToolResult;
     signal?: AbortSignal;
   }) =>
-    | Partial<Pick<HostToolResultRequest, "uiContext" | "activeTools">>
+    | Partial<
+        Pick<
+          HostToolResultRequest,
+          | "uiContext"
+          | "activeTools"
+          | "scopeId"
+          | "activeToolDelta"
+          | "activeToolNames"
+          | "activeToolRevision"
+        >
+      >
     | void
     | Promise<
-        Partial<Pick<HostToolResultRequest, "uiContext" | "activeTools">> | void
+        | Partial<
+            Pick<
+              HostToolResultRequest,
+              | "uiContext"
+              | "activeTools"
+              | "scopeId"
+              | "activeToolDelta"
+              | "activeToolNames"
+              | "activeToolRevision"
+            >
+          >
+        | void
       >;
   onToolDenied?: (request: {
     turnId: string;
@@ -90,7 +116,7 @@ export interface ExecuteSpotlightTurnStreamOptions {
     turnId: string,
     result: HostToolResultRequest,
     signal?: AbortSignal,
-  ) => Promise<{ ok: true }>;
+  ) => Promise<HostToolResultResponse | { ok: true }>;
   submitUserQuestionAnswer?: (
     turnId: string,
     answer: SpotlightUserQuestionAnswerRequest,
@@ -328,6 +354,13 @@ export async function executeSpotlightTurnStream(
             trace: execResult.trace,
             uiContext: refreshed?.uiContext ?? execResult.uiContext,
             activeTools: refreshed?.activeTools ?? execResult.activeTools,
+            scopeId: refreshed?.scopeId ?? execResult.scopeId,
+            activeToolDelta:
+              refreshed?.activeToolDelta ?? execResult.activeToolDelta,
+            activeToolNames:
+              refreshed?.activeToolNames ?? execResult.activeToolNames,
+            activeToolRevision:
+              refreshed?.activeToolRevision ?? execResult.activeToolRevision,
           },
           signal,
         );

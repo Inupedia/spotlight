@@ -10,6 +10,12 @@ import {
   discoverVirtualAutoCatalog,
   type SpotlightBindingOverride,
 } from "../node/scanner/projectScanner.js";
+import {
+  compileProjectSkills,
+  emitPrecompiledSkillsModule,
+} from "../node/capabilities/skillCompiler.js";
+
+export type SpotlightDiscoveryMode = "reviewed" | "inferred" | "explicit";
 
 export interface SpotlightClientToolsOptions {
   include?: string | RegExp;
@@ -18,6 +24,21 @@ export interface SpotlightClientToolsOptions {
   manifestFileName?: string;
   /** Optional path alias map (defaults to resolving `@/` to nearest `src/`). */
   aliases?: Record<string, string>;
+  /**
+   * 1.2 Discovery mode:
+   * - `"reviewed"` (recommended for new projects): only explicit bindings & reviewed config enter runtime catalog.
+   * - `"inferred"`: legacy bare `spotlight()` auto-discovery of safe L2 candidates (sensitive env/secrets still blocked).
+   * - `"explicit"`: legacy `spotlightVitePlugin()` explicit-only mode without auto catalog injection.
+   */
+  discovery?: SpotlightDiscoveryMode;
+  /**
+   * Override runtime package specifier emitted by virtual modules & transforms.
+   * Auto-resolves to `"@inupedia/spotlight/core"` when the consumer depends on `@inupedia/spotlight`,
+   * otherwise `"@inupedia/spotlight-client/core"`.
+   */
+  runtimePackage?: string;
+  /** Optional custom application skill roots relative to project root (defaults to `.spotlight/skills` and `.inupedia/skills`). */
+  skillRoots?: readonly string[];
   /**
    * Automatically discover safe L2 Store & Service read/navigation capabilities
    * into `virtual:spotlight/catalog` with lazy dynamic `import()` and HMR.
@@ -2334,22 +2355,118 @@ function inferProjectIdFromPackageJson(rootDir: string): string {
 const VIRTUAL_CATALOG_ID = "virtual:spotlight/catalog";
 const VIRTUAL_ACTIONS_ID = "virtual:spotlight/actions";
 const VIRTUAL_RESOURCES_ID = "virtual:spotlight/resources";
+const VIRTUAL_SKILLS_ID = "virtual:spotlight/skills";
 const VIRTUAL_MANIFEST_ID = "virtual:spotlight-manifest";
 
 const RESOLVED_VIRTUAL_CATALOG_ID = "\0virtual:spotlight/catalog";
 const RESOLVED_VIRTUAL_RESOURCES_ID = "\0virtual:spotlight/resources";
+const RESOLVED_VIRTUAL_SKILLS_ID = "\0virtual:spotlight/skills";
+
+function resolvePublicRuntimePackage(
+  rootDir: string,
+  explicitRuntimePackage?: string,
+): string {
+  if (explicitRuntimePackage?.trim()) return explicitRuntimePackage.trim();
+  const pkgPath = join(rootDir, "package.json");
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+        peerDependencies?: Record<string, string>;
+      };
+      if (
+        pkg.dependencies?.["@inupedia/spotlight"] ||
+        pkg.devDependencies?.["@inupedia/spotlight"] ||
+        pkg.peerDependencies?.["@inupedia/spotlight"]
+      ) {
+        const installedPkgPath = join(
+          rootDir,
+          "node_modules",
+          "@inupedia",
+          "spotlight",
+          "package.json",
+        );
+        if (existsSync(installedPkgPath)) {
+          try {
+            const installed = JSON.parse(
+              readFileSync(installedPkgPath, "utf8"),
+            ) as { exports?: Record<string, unknown> };
+            if (installed.exports && !("./core" in installed.exports)) {
+              return "@inupedia/spotlight";
+            }
+          } catch {
+            // fallback to /core
+          }
+        }
+        return "@inupedia/spotlight/core";
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+  return "@inupedia/spotlight-client/core";
+}
+
+function resolveDiscoverySettings(
+  options: SpotlightClientToolsOptions,
+  defaults: { autoDiscover: boolean; autoInjectCatalog: boolean },
+): { autoDiscover: boolean; autoInjectCatalog: boolean } {
+  const mode = options.discovery;
+  if (!mode) {
+    return {
+      autoDiscover: options.autoDiscover ?? defaults.autoDiscover,
+      autoInjectCatalog: options.autoInjectCatalog ?? defaults.autoInjectCatalog,
+    };
+  }
+  if (mode === "reviewed") {
+    if (options.autoDiscover === true) {
+      throw new Error(
+        `spotlight: conflicting options — discovery: "reviewed" cannot be combined with autoDiscover: true.`,
+      );
+    }
+    return {
+      autoDiscover: false,
+      autoInjectCatalog: options.autoInjectCatalog ?? true,
+    };
+  }
+  if (mode === "explicit") {
+    if (options.autoDiscover === true) {
+      throw new Error(
+        `spotlight: conflicting options — discovery: "explicit" cannot be combined with autoDiscover: true.`,
+      );
+    }
+    return {
+      autoDiscover: false,
+      autoInjectCatalog: options.autoInjectCatalog ?? false,
+    };
+  }
+  // mode === "inferred"
+  if (options.autoDiscover === false) {
+    throw new Error(
+      `spotlight: conflicting options — discovery: "inferred" cannot be combined with autoDiscover: false.`,
+    );
+  }
+  return {
+    autoDiscover: true,
+    autoInjectCatalog: options.autoInjectCatalog ?? true,
+  };
+}
 
 export function spotlightClientTools(
   options: SpotlightClientToolsOptions = {},
 ): Plugin {
   const include = options.include ?? "/src/";
-  const autoDiscover = options.autoDiscover ?? false;
-  const autoInjectCatalog = options.autoInjectCatalog ?? false;
+  const { autoDiscover, autoInjectCatalog } = resolveDiscoverySettings(options, {
+    autoDiscover: false,
+    autoInjectCatalog: false,
+  });
   const lazyModules = options.lazyModules ?? true;
   const descriptors = new Map<string, BuildDescriptor>();
   const manualDescriptorNames = new Set<string>();
   let productionBuild = false;
   let rootDir = process.cwd();
+  let resolvedRuntimePkg = options.runtimePackage ?? "@inupedia/spotlight-client/core";
 
   const resolveProjectId = () =>
     options.projectId?.trim() || inferProjectIdFromPackageJson(rootDir);
@@ -2385,6 +2502,10 @@ export function spotlightClientTools(
     },
     configResolved(config) {
       rootDir = config.root || process.cwd();
+      resolvedRuntimePkg = resolvePublicRuntimePackage(
+        rootDir,
+        options.runtimePackage,
+      );
       productionBuild =
         config.command === "build" && config.mode === "production";
     },
@@ -2399,16 +2520,28 @@ export function spotlightClientTools(
       if (id === VIRTUAL_RESOURCES_ID) {
         return RESOLVED_VIRTUAL_RESOURCES_ID;
       }
+      if (id === VIRTUAL_SKILLS_ID) {
+        return RESOLVED_VIRTUAL_SKILLS_ID;
+      }
       return null;
     },
     load(id) {
       if (id === RESOLVED_VIRTUAL_RESOURCES_ID) {
         return `export const spotlightDiscoveredResources = [];\nexport default spotlightDiscoveredResources;\n`;
       }
+      if (id === RESOLVED_VIRTUAL_SKILLS_ID) {
+        const compiled = compileProjectSkills({
+          projectRoot: rootDir,
+          skillRoots: options.skillRoots,
+          knownToolNames:
+            descriptors.size > 0 ? new Set(descriptors.keys()) : undefined,
+        });
+        return emitPrecompiledSkillsModule(compiled);
+      }
       if (id !== RESOLVED_VIRTUAL_CATALOG_ID) return null;
 
       const lines: string[] = [
-        `import { getAutoDiscoveredTools, registerLazyAutoDiscoveredTool, invokeRegisteredAutoDiscoveredTool } from "@inupedia/spotlight-client";`,
+        `import { getAutoDiscoveredTools, registerLazyAutoDiscoveredTool, invokeRegisteredAutoDiscoveredTool } from ${JSON.stringify(resolvedRuntimePkg)};`,
       ];
 
       // 1. Optional build-time auto-discovered L2 Store & Service catalog (lazy dynamic imports!)
@@ -2488,9 +2621,12 @@ export function spotlightClientTools(
           lines.push(`import ${JSON.stringify(file)};`);
           continue;
         }
+        let lazyIdx = 0;
         for (const { desc } of globalItems) {
+          lazyIdx += 1;
+          const refVar = `__slLazy_${lazyIdx}_${desc.name.replace(/[^a-zA-Z0-9_]/gu, "_")}`;
           lines.push(
-            `registerLazyAutoDiscoveredTool(${JSON.stringify(desc)}, async (input, ctx) => { await import(${JSON.stringify(file)}); return invokeRegisteredAutoDiscoveredTool(${JSON.stringify(desc.name)}, input, ctx); }, { priority: "manual" });`,
+            `const ${refVar} = registerLazyAutoDiscoveredTool(${JSON.stringify(desc)}, async (input, ctx) => { await import(${JSON.stringify(file)}); return invokeRegisteredAutoDiscoveredTool(${JSON.stringify(desc.name)}, input, ctx, ${refVar}); }, { priority: "manual" });`,
           );
         }
       }
@@ -2508,10 +2644,19 @@ export function spotlightClientTools(
     },
     handleHotUpdate(ctx) {
       const clean = ctx.file.replace(/\\/gu, "/");
-      if (
-        clean.includes("/node_modules/") ||
-        !/\.(?:[cm]?[jt]sx?|vue)$/u.test(clean)
-      ) {
+      if (clean.includes("/node_modules/")) {
+        return;
+      }
+      if (clean.endsWith("/SKILL.md") || clean.endsWith("SKILL.md")) {
+        const skillMod = ctx.server.moduleGraph.getModuleById(
+          RESOLVED_VIRTUAL_SKILLS_ID,
+        );
+        if (skillMod) {
+          ctx.server.moduleGraph.invalidateModule(skillMod);
+        }
+        return;
+      }
+      if (!/\.(?:[cm]?[jt]sx?|vue)$/u.test(clean)) {
         return;
       }
       const mod = ctx.server.moduleGraph.getModuleById(
@@ -2528,7 +2673,9 @@ export function spotlightClientTools(
       let injectedCatalogImport = false;
       if (
         autoInjectCatalog &&
-        /\bcreateSpotlight\s*\(/u.test(workingCode) &&
+        (/\bcreateSpotlight\s*\(/u.test(workingCode) ||
+          /\bmountSpotlight\s*\(/u.test(workingCode) ||
+          /<\s*SpotlightProvider\b/u.test(workingCode)) &&
         !workingCode.includes(VIRTUAL_CATALOG_ID) &&
         !workingCode.includes(VIRTUAL_MANIFEST_ID) &&
         !workingCode.includes(VIRTUAL_ACTIONS_ID)
@@ -2544,7 +2691,7 @@ export function spotlightClientTools(
           manualDescriptorNames.add(descriptor.name);
           descriptors.set(descriptor.name, descriptor);
         },
-        { aliases: options.aliases },
+        { aliases: options.aliases, runtimeImportSource: resolvedRuntimePkg },
       );
 
       if (transformed) return transformed;
@@ -2603,11 +2750,16 @@ export function spotlightClientTools(
  * automatic catalog loading on `createSpotlight(...)`, and dev HMR out of the box.
  */
 export function spotlight(options: SpotlightClientToolsOptions = {}): Plugin {
-  return spotlightClientTools({
+  const { autoDiscover, autoInjectCatalog } = resolveDiscoverySettings(options, {
     autoDiscover: true,
     autoInjectCatalog: true,
-    lazyModules: true,
+  });
+  return spotlightClientTools({
     ...options,
+    discovery: undefined,
+    autoDiscover,
+    autoInjectCatalog,
+    lazyModules: options.lazyModules ?? true,
   });
 }
 

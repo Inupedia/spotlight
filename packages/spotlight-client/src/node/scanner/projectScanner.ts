@@ -5,6 +5,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { gzipSync } from "node:zlib";
+import type { SpotlightDiagnosticV1 } from "@inupedia/spotlight-protocol";
+import {
+  detectSensitiveCandidate,
+  scanMultiFrameworkSource,
+  scanOpenApiCandidates,
+} from "./multiFrameworkDiscovery.js";
 
 const traverseAst = ((
   traverseImport as unknown as { default?: typeof traverseImport }
@@ -103,6 +109,7 @@ export interface ProjectCapabilityScanResult {
   readyBarriersCount: number;
   manualToolWrappersCount: number;
   manualSkillsCount: number;
+  diagnostics?: SpotlightDiagnosticV1[];
 }
 
 export interface ScanProjectCapabilitiesOptions {
@@ -533,6 +540,16 @@ export function analyzeFunctionRisk(
   requiresConfirmation: boolean;
   signals: string[];
 } | null {
+  const sensitiveCheck = detectSensitiveCandidate(fnName, relPath, fnNode);
+  if (sensitiveCheck.sensitive) {
+    return {
+      riskCategory: "high_risk",
+      classification: "GATED",
+      recommendedTier: "mutate",
+      requiresConfirmation: true,
+      signals: sensitiveCheck.signals,
+    };
+  }
   const signals = new Set<string>();
 
   const inspectSubtree = (rootNode: t.Node | null | undefined) => {
@@ -1360,6 +1377,41 @@ export function scanProjectCapabilities(
   const boundNamesLower = new Set(
     boundTools.map((tool) => tool.name.toLowerCase()),
   );
+  const scanDiagnostics: SpotlightDiagnosticV1[] = [];
+  for (const absFile of allFiles) {
+    const rel = toPosixPath(relative(projectRoot, absFile));
+    if (isTestFile(rel) || !/\.[cm]?[jt]sx?$/i.test(rel)) continue;
+    let src = "";
+    try {
+      src = readFileSync(absFile, "utf8");
+    } catch {
+      continue;
+    }
+    const mf = scanMultiFrameworkSource(rel, src);
+    for (const r of mf.routes) {
+      const k = `${r.file}::${r.path}`;
+      if (!seenRoutes.has(k)) {
+        seenRoutes.add(k);
+        routes.push(r);
+      }
+    }
+    for (const c of mf.candidates) {
+      const exists = rawCandidates.some(
+        (existing) => existing.file === c.file && existing.name === c.name,
+      );
+      if (!exists) rawCandidates.push(c);
+    }
+    scanDiagnostics.push(...mf.diagnostics);
+  }
+  const openApi = scanOpenApiCandidates(projectRoot);
+  for (const c of openApi.candidates) {
+    const exists = rawCandidates.some(
+      (existing) => existing.file === c.file && existing.name === c.name,
+    );
+    if (!exists) rawCandidates.push(c);
+  }
+  scanDiagnostics.push(...openApi.diagnostics);
+
   const candidates: ScannedCandidateAction[] = rawCandidates.map((cand) => ({
     ...cand,
     alreadyBound: boundNamesLower.has(cand.name.toLowerCase()),
@@ -1378,6 +1430,7 @@ export function scanProjectCapabilities(
     readyBarriersCount,
     manualToolWrappersCount,
     manualSkillsCount,
+    diagnostics: scanDiagnostics,
   };
 }
 

@@ -12,6 +12,10 @@ export const SPOTLIGHT_APP_SCHEMA_V1 = {
       properties: {
         protocolVersion: { const: "spotlight.app/1" },
         projectId: { type: "string", minLength: 1 },
+        environmentId: { type: "string" },
+        instanceId: { type: "string" },
+        skillVersion: { type: "string" },
+        configRevision: { type: "string" },
         clientInfo: { type: "object" },
         capabilities: { type: "object" },
         toolManifest: { type: "object" },
@@ -25,9 +29,24 @@ export const SPOTLIGHT_APP_SCHEMA_V1 = {
       properties: {
         input: { type: "string", minLength: 1 },
         capabilitySessionId: { type: "string" },
+        scopeId: { type: "string" },
+        activeToolNames: { type: "array", items: { type: "string" } },
+        activeToolRevision: { type: "integer", minimum: 0 },
+        activeToolUpdates: { type: "array" },
         outputSchema: { type: "object" },
         additionalContext: { type: "object" },
         policy: { type: "object" },
+      },
+    },
+    activeToolsResyncRequest: {
+      type: "object",
+      required: ["scopeId", "baseRevision", "revision", "activeToolNames"],
+      properties: {
+        scopeId: { type: "string", minLength: 1 },
+        baseRevision: { type: "integer", minimum: 0 },
+        revision: { type: "integer", minimum: 0 },
+        activeToolNames: { type: "array", items: { type: "string" } },
+        updates: { type: "array" },
       },
     },
     turnEvent: {

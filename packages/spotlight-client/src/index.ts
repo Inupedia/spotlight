@@ -16,11 +16,15 @@ export {
   SpotlightToolValidationError,
 } from "./clientTool.js";
 export {
+  createCollectionResourceProvider,
   defineResourceProvider,
+  type CreateCollectionResourceOptions,
+  type SpotlightCollectionResourceAction,
   type SpotlightResourceAction,
   type SpotlightResourceProvider,
   type SpotlightResourceProviderOptions,
 } from "./resourceProvider.js";
+export * from "./runtime/index.js";
 export {
   appendProjectQuery,
   buildJsonHeaders,

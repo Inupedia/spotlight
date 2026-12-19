@@ -32,6 +32,11 @@ export interface KnowledgeTurnObserver {
         },
   ): void;
   onServerToolEvent?(event: SpotlightKnowledgeToolStreamEvent): void;
+  /** Shared execution policy gate for direct serverTool invocations (T18). */
+  checkServerToolPolicy?(
+    toolName: string,
+    effect: "read" | "write",
+  ): { allowed: boolean; reason?: string };
 }
 
 function toJsonValue(value: unknown): JsonValue {
@@ -428,6 +433,15 @@ export class SpotlightKnowledgeController {
       execute: async (rawArgs, exec) => {
         if (exec.agent !== this.boundAgent || !this.activeObserver) {
           throw new Error("SERVER_TOOL_OUTSIDE_ACTIVE_TURN");
+        }
+        const gate = this.activeObserver.checkServerToolPolicy?.(
+          serverTool.name,
+          serverTool.metadata.effect === "read" ? "read" : "write",
+        );
+        if (gate && !gate.allowed) {
+          throw new Error(
+            `TOOL_POLICY_DENIED: ${gate.reason ?? `Server tool "${serverTool.name}" is blocked by policy`}`,
+          );
         }
         const input =
           rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)

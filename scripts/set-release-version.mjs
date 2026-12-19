@@ -11,14 +11,10 @@ if (!version || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
   process.exit(1);
 }
 
-const packageDirs = [
-  "packages/spotlight-protocol",
-  "packages/spotlight-memory",
-  "packages/spotlight-client",
-  "packages/spotlight-server",
-  "packages/spotlight-vue",
-  "packages/spotlight",
-];
+const manifest = JSON.parse(
+  fs.readFileSync(path.join(rootDir, "scripts/release-packages.json"), "utf8"),
+);
+const packageDirs = manifest.packages.map((entry) => entry.dir);
 
 function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));

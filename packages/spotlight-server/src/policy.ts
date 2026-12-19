@@ -1,6 +1,7 @@
 import {
   deriveToolTier,
   type FrontendToolDescriptorV1,
+  type SpotlightProjectPolicyV1,
   type SpotlightTurnPolicy,
 } from "@inupedia/spotlight-protocol";
 
@@ -17,12 +18,44 @@ export type SpotlightPolicyDecision =
  * NEVER downgrade risk or pre-approve risky (`mutate` / `external` / `high` /
  * `requiresConfirmation`) tools via the turn request payload. Risky tools must
  * go through call-bound approval.
+ *
+ * In 1.2+, project-level `emergencyDisabledTools`, role restrictions, and
+ * `forceConfirmation` overrides are evaluated on every dispatch & approval.
  */
 export class SpotlightPolicyEngine {
   evaluate(
     tool: FrontendToolDescriptorV1,
     policy: SpotlightTurnPolicy | undefined,
+    projectPolicy?: SpotlightProjectPolicyV1,
+    callerRoles?: readonly string[],
   ): SpotlightPolicyDecision {
+    if (projectPolicy?.emergencyDisabledTools?.includes(tool.name)) {
+      return {
+        action: "deny",
+        reason: `Tool "${tool.name}" is emergency-disabled by project policy`,
+      };
+    }
+
+    const override = projectPolicy?.toolOverrides?.find(
+      (ov) => ov.toolName === tool.name,
+    );
+    if (override?.disabled) {
+      return {
+        action: "deny",
+        reason: `Tool "${tool.name}" is disabled by project policy`,
+      };
+    }
+    if (override?.allowedRoles && override.allowedRoles.length > 0) {
+      const roles = callerRoles ?? [];
+      const permitted = override.allowedRoles.some((r) => roles.includes(r));
+      if (!permitted) {
+        return {
+          action: "deny",
+          reason: `Caller lacks required role(s) [${override.allowedRoles.join(", ")}] for tool "${tool.name}"`,
+        };
+      }
+    }
+
     const approved = new Set(policy?.approvedToolNames ?? []);
     const denied = new Set(policy?.deniedToolNames ?? []);
     if (denied.has(tool.name)) {
@@ -33,8 +66,10 @@ export class SpotlightPolicyEngine {
       deriveToolTier(tool) === "mutate" ||
       tool.sideEffect === "external" ||
       tool.riskLevel === "high" ||
-      tool.requiresConfirmation === true;
-    const mode = policy?.approvalMode ?? "on_risk";
+      tool.requiresConfirmation === true ||
+      override?.forceConfirmation === true;
+    const mode =
+      policy?.approvalMode ?? projectPolicy?.defaultApprovalMode ?? "on_risk";
 
     if (risky && mode === "never") {
       return {
@@ -45,7 +80,9 @@ export class SpotlightPolicyEngine {
     if (risky) {
       return {
         action: "require_approval",
-        reason: "Tool can change external state or declares high risk",
+        reason: override?.forceConfirmation
+          ? "Tool requires confirmation under project policy"
+          : "Tool can change external state or declares high risk",
       };
     }
 

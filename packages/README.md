@@ -1,12 +1,12 @@
-# Inupedia Spotlight 1.0 SDK Packages
+# Inupedia Spotlight 1.2 SDK Packages
 
 | Package | npm name | Role |
 | --- | --- | --- |
-| `spotlight` | `@inupedia/spotlight` | 统一 L0–L3 前端 SDK（`.`, `./vue`, `./vite`, `./node`, `./protocol`, `./style.css`）及 `spotlight` CLI（`scan` / `report`） |
-| `spotlight-protocol` | `@inupedia/spotlight-protocol` | Client / Server 共享 v1 协议、SSE 事件与审批契约 |
-| `spotlight-client` | `@inupedia/spotlight-client` | 框架无关 Client Tool 运行时、统一 `turnDriver`、Vite 跨文件 TS 推导插件与 Node 静态扫描器 |
-| `spotlight-vue` | `@inupedia/spotlight-vue` | Vue 3.4/3.5 UI Shell、`createSpotlight`、`SpotlightScope` 多实例隔离、`elementPlusAdapter`、`useSpotlightReady` |
-| `spotlight-server` | `@inupedia/spotlight-server` | 基于 `@deepseek-ai/dsh` 的无头 Agent Server（可信能力清单防提权、双端 fail-closed 审批、SQLite 会话持久化与 TTL/LRU 回收） |
+| `spotlight` | `@inupedia/spotlight` | 统一多框架前端 SDK（`.`, `./core`, `./vue`, `./react`, `./vanilla`, `./ui`, `./plugins/voice`, `./plugins/avatar`, `./vite`, `./node`, `./protocol`, `./style.css`）及 `spotlight` CLI（`init` / `scan` / `generate --review` / `verify` / `report` / `project`） |
+| `spotlight-protocol` | `@inupedia/spotlight-protocol` | Client / Server 共享 v1 协议、SSE、`activeToolRefs` 差量、有界工作流与项目管理 API 契约 |
+| `spotlight-client` | `@inupedia/spotlight-client` | 框架无关共享 Scope/执行器（`/core`）、Shadow DOM 按需 UI（`/ui`）、HTML/AntD 语义适配器（`/adapters`）、Vite AST 与构建期 Skill 编译器（`/vite`）及 Node 扫描/CLI（`/node`） |
+| `spotlight-vue` | `@inupedia/spotlight-vue` | Vue 3.4/3.5 适配层、`createSpotlight`、`useSpotlight`、`useSpotlightResource`、`elementPlusAdapter` 与按需 UI 挂载 |
+| `spotlight-server` | `@inupedia/spotlight-server` | 基于 `@deepseek-ai/dsh` 的单/多项目无头 Agent Server、差量协议追踪、有界工作流、RBAC 管理 API 与独立 `/admin` 管理控制台 |
 | `spotlight-memory` | `@inupedia/spotlight-memory` | 可选独立记忆原语包 |
 
 ## 零业务改动接入（Vue 3 + Vite）

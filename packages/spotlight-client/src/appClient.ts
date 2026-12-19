@@ -2,9 +2,13 @@ import {
   SPOTLIGHT_APP_PROTOCOL_V1,
   defaultSpotlightClientCapabilities,
   spotlightSkillToolNames,
+  type AgentUiContext,
   type FrontendToolManifestV1,
   type HostToolProgressRequest,
   type HostToolResultRequest,
+  type HostToolResultResponse,
+  type SpotlightActiveToolsResyncRequest,
+  type SpotlightActiveToolsResyncResponse,
   type SpotlightInitializeResponse,
   type SpotlightItem,
   type SpotlightSkill,
@@ -30,6 +34,11 @@ import {
   type ClientTool,
 } from "./clientTool.js";
 import type { SpotlightResourceProvider } from "./resourceProvider.js";
+import {
+  computeActiveToolDelta,
+  executeScopedSpotlightTool,
+  type SpotlightScope,
+} from "./runtime/index.js";
 import { executeSpotlightTurnStream } from "./turnDriver.js";
 
 export interface SpotlightAppClientOptions extends SpotlightClientConfig {
@@ -43,6 +52,24 @@ export interface SpotlightAppClientOptions extends SpotlightClientConfig {
     | readonly SpotlightResourceProvider[]
     | (() => readonly SpotlightResourceProvider[]);
   frontendBuildId?: string;
+  /** Optional explicit deployment environment ID verified against the server. */
+  environmentId?: string;
+  /** Optional client application instance ID isolating multiple instances on one page. */
+  instanceId?: string;
+  /** Optional tenant ID included in initialization cache keys. */
+  tenantId?: string;
+  /** Optional authenticated subject ID included in initialization cache keys. */
+  subjectId?: string | (() => string | undefined);
+  /** Optional precompiled skill content digest for cache invalidation. */
+  skillVersion?: string;
+  /** Optional shared SpotlightScope bound to this client instance (T04/T05). */
+  scope?: SpotlightScope;
+  /** Optional base UI context provider merged with `scope` slices on each turn & tool refresh. */
+  getUiContext?: () => AgentUiContext | undefined;
+  /** Negotiate 1.2 `activeToolRefs` delta protocol when supported by the server (default true when `scope` is bound). */
+  activeToolRefs?: boolean;
+  /** Optional legacy global ready wait mode for backward compatibility. */
+  legacyGlobalReadyWait?: boolean;
   skills?:
     | Array<SpotlightSkill | SpotlightSkillRegistration>
     | (() => Array<SpotlightSkill | SpotlightSkillRegistration>);
@@ -181,8 +208,10 @@ function parseSseFrames(buffer: string): {
 export class SpotlightAppClient {
   private readonly http;
   private initialization: Promise<SpotlightInitializeResponse> | null = null;
-  private initializedDigest: string | null = null;
+  private initializedCacheKey: string | null = null;
   private capabilitySessionId: string | null = null;
+  private negotiatedActiveToolRefs = false;
+  private serverConfigRevision: string | null = null;
   private toolRegistry: ReturnType<typeof createClientToolRegistry> | null =
     null;
 
@@ -190,10 +219,29 @@ export class SpotlightAppClient {
     this.http = createSpotlightHttp(options);
   }
 
+  get supportsActiveToolRefs(): boolean {
+    return this.negotiatedActiveToolRefs;
+  }
+
+  get configRevision(): string | null {
+    return this.serverConfigRevision;
+  }
+
   private async manifest(): Promise<FrontendToolManifestV1> {
     if (this.options.toolManifest)
       return asyncValueOf(this.options.toolManifest);
     const tools = this.resolveTools();
+    if (this.options.scope) {
+      const manifest = await this.options.scope.getOrCreateManifest({
+        projectId: this.options.projectId,
+        frontendBuildId: this.options.frontendBuildId?.trim() || "development",
+        configuredTools: tools,
+      });
+      this.toolRegistry = createClientToolRegistry(
+        this.options.scope.collectAllActiveTools(tools),
+      );
+      return manifest;
+    }
     this.toolRegistry = createClientToolRegistry(tools);
     return createClientToolManifest({
       projectId: this.options.projectId,
@@ -224,26 +272,55 @@ export class SpotlightAppClient {
 
   async initialize(signal?: AbortSignal): Promise<SpotlightInitializeResponse> {
     const manifest = await this.manifest();
-    if (
-      this.initialization &&
-      this.initializedDigest === manifest.manifestDigest
-    ) {
+    const subjectId =
+      typeof this.options.subjectId === "function"
+        ? (this.options.subjectId() ?? "")
+        : (this.options.subjectId ?? "");
+    const catalogRev = this.options.scope?.catalogRevision ?? 0;
+    const cacheKey = [
+      this.http.getBase(),
+      this.options.tenantId ?? "",
+      this.options.projectId,
+      subjectId,
+      manifest.frontendBuildId,
+      manifest.manifestDigest,
+      catalogRev,
+      this.options.skillVersion ?? "",
+      this.serverConfigRevision ?? "",
+    ].join("::");
+    if (this.initialization && this.initializedCacheKey === cacheKey) {
       return this.initialization;
     }
-    this.initializedDigest = manifest.manifestDigest;
+    this.initializedCacheKey = cacheKey;
     const normalizedSkills = normalizeSkills(this.resolveSkills());
+    const wantActiveToolRefs =
+      this.options.activeToolRefs ?? Boolean(this.options.scope);
     this.initialization = this.http
       .postJson<SpotlightInitializeResponse>(
         "/v1/initialize",
         {
           protocolVersion: SPOTLIGHT_APP_PROTOCOL_V1,
           projectId: this.options.projectId,
+          ...(this.options.environmentId
+            ? { environmentId: this.options.environmentId }
+            : {}),
+          ...(this.options.instanceId
+            ? { instanceId: this.options.instanceId }
+            : {}),
+          ...(this.options.skillVersion
+            ? { skillVersion: this.options.skillVersion }
+            : {}),
+          ...(this.serverConfigRevision
+            ? { configRevision: this.serverConfigRevision }
+            : {}),
           clientInfo: {
             name: this.options.clientInfo?.name ?? "spotlight-typescript",
             title: this.options.clientInfo?.title,
-            version: this.options.clientInfo?.version ?? "0.9.0",
+            version: this.options.clientInfo?.version ?? "1.2.0",
           },
-          capabilities: defaultSpotlightClientCapabilities(),
+          capabilities: defaultSpotlightClientCapabilities({
+            activeToolRefs: wantActiveToolRefs,
+          }),
           toolManifest: manifest,
           skills: normalizedSkills.registrations,
           skillDefinitions: normalizedSkills.definitions,
@@ -252,14 +329,25 @@ export class SpotlightAppClient {
       )
       .then((response) => {
         this.capabilitySessionId = response.capabilitySession.id;
+        this.negotiatedActiveToolRefs =
+          wantActiveToolRefs && response.capabilities?.activeToolRefs === true;
+        this.serverConfigRevision = response.configRevision ?? null;
         return response;
       })
       .catch((error) => {
         this.initialization = null;
         this.capabilitySessionId = null;
+        this.negotiatedActiveToolRefs = false;
         throw error;
       });
     return this.initialization;
+  }
+
+  invalidateInitialization(): void {
+    this.initialization = null;
+    this.initializedCacheKey = null;
+    this.capabilitySessionId = null;
+    this.negotiatedActiveToolRefs = false;
   }
 
   async startThread(
@@ -349,8 +437,48 @@ export class SpotlightAppClient {
     options: SpotlightRunOptions = {},
   ): Promise<SpotlightRunResult> {
     const { signal, threadId, onEvent, onDelta, ...request } = options;
+    const scope = this.options.scope;
+    const configuredTools = this.resolveTools();
+
     const thread = await this.startThread(threadId, signal);
-    const turn = await this.startTurn(thread.id, { ...request, input }, signal);
+
+    let turnRequest: SpotlightTurnStartRequest = { ...request, input };
+    let activeRevision = 0;
+    let activeNameSet = new Set<string>();
+
+    if (scope) {
+      const uiContext =
+        request.uiContext ??
+        scope.composeEffectiveUiContext(this.options.getUiContext);
+      const activeDescriptors = scope.collectActiveToolDescriptors(
+        configuredTools,
+        (uiContext ?? {}) as Record<string, unknown>,
+      );
+      activeNameSet = new Set(activeDescriptors.map((d) => d.name));
+      if (this.negotiatedActiveToolRefs) {
+        const { activeTools: _omitLegacy, ...rest } = turnRequest;
+        turnRequest = {
+          ...rest,
+          uiContext,
+          scopeId: scope.id,
+          activeToolNames: [...activeNameSet].sort(),
+          activeToolRevision: 0,
+        };
+      } else {
+        turnRequest = {
+          ...turnRequest,
+          uiContext,
+          activeTools: activeDescriptors,
+        };
+      }
+    }
+
+    const turn = await this.startTurn(thread.id, turnRequest, signal);
+    let lastExecSnapshot: {
+      uiContext?: AgentUiContext;
+      activeDescriptors?: import("@inupedia/spotlight-protocol").FrontendToolDescriptorV1[];
+    } | null = null;
+
     const outcome = await executeSpotlightTurnStream({
       turnId: turn.id,
       stream: this.streamTurn(turn.id, signal),
@@ -360,6 +488,7 @@ export class SpotlightAppClient {
       approveTool: this.options.approveTool,
       answerQuestion: this.options.answerQuestion,
       executeTool: async ({ turnId, item, reportProgress, signal: runSig }) => {
+        lastExecSnapshot = null;
         if (this.options.executeTool) {
           return this.options.executeTool({
             turnId,
@@ -367,6 +496,29 @@ export class SpotlightAppClient {
             reportProgress,
             signal: runSig,
           });
+        }
+        if (scope) {
+          const exec = await executeScopedSpotlightTool({
+            scope,
+            configuredTools: this.resolveTools(),
+            getBaseUiContext: this.options.getUiContext,
+            toolName: item.tool,
+            input: item.arguments,
+            reportProgress,
+            signal: runSig,
+            legacyGlobalReadyWait: this.options.legacyGlobalReadyWait,
+          });
+          lastExecSnapshot = {
+            uiContext: exec.uiContext,
+            activeDescriptors: exec.activeDescriptors,
+          };
+          return exec.envelope.success
+            ? { success: true, output: exec.envelope }
+            : {
+                success: false,
+                error: exec.envelope.error.message,
+                errorCode: exec.envelope.error.code,
+              };
         }
         if (this.toolRegistry?.has(item.tool)) {
           const result = await this.toolRegistry.executeResult(
@@ -390,11 +542,110 @@ export class SpotlightAppClient {
           error: `Client tool is not registered: ${item.tool}`,
         };
       },
+      afterToolExecuted: scope
+        ? async () => {
+            const snapshot = lastExecSnapshot;
+            const uiContext =
+              snapshot?.uiContext ??
+              scope.composeEffectiveUiContext(this.options.getUiContext);
+            const activeDescriptors =
+              snapshot?.activeDescriptors ??
+              scope.collectActiveToolDescriptors(
+                this.resolveTools(),
+                (uiContext ?? {}) as Record<string, unknown>,
+              );
+            const nextNames = new Set(activeDescriptors.map((d) => d.name));
+            if (this.negotiatedActiveToolRefs) {
+              const delta = computeActiveToolDelta({
+                scopeId: scope.id,
+                previousNames: activeNameSet,
+                nextNames,
+                baseRevision: activeRevision,
+              });
+              if (delta) {
+                activeRevision = delta.revision;
+                activeNameSet = nextNames;
+                return {
+                  uiContext,
+                  scopeId: scope.id,
+                  activeToolDelta: delta,
+                };
+              }
+              return { uiContext, scopeId: scope.id };
+            }
+            const changed =
+              nextNames.size !== activeNameSet.size ||
+              [...nextNames].some((n) => !activeNameSet.has(n));
+            if (changed) {
+              activeNameSet = nextNames;
+              return { uiContext, activeTools: activeDescriptors };
+            }
+            return { uiContext };
+          }
+        : undefined,
       submitToolApproval: (id, approval, sig) =>
         this.submitToolApproval(id, approval, sig),
       submitToolProgress: (id, progress, sig) =>
         this.submitToolProgress(id, progress, sig),
-      submitToolResult: (id, res, sig) => this.submitToolResult(id, res, sig),
+      submitToolResult: async (id, res, sig) => {
+        try {
+          const ack = await this.submitToolResult(id, res, sig);
+          if (typeof ack.acceptedRevision === "number") {
+            activeRevision = ack.acceptedRevision;
+          }
+          return ack;
+        } catch (error) {
+          if (
+            scope &&
+            this.negotiatedActiveToolRefs &&
+            error instanceof SpotlightHttpError &&
+            error.code === "ACTIVE_SET_STALE"
+          ) {
+            // Re-read current page snapshot and resync before retrying result submission
+            const freshUi = scope.composeEffectiveUiContext(
+              this.options.getUiContext,
+            );
+            const freshTools = scope.collectActiveToolDescriptors(
+              this.resolveTools(),
+              (freshUi ?? {}) as Record<string, unknown>,
+            );
+            const freshNames = freshTools.map((t) => t.name).sort();
+            const detailsRecord =
+              error.details && typeof error.details === "object"
+                ? (error.details as Record<string, unknown>)
+                : null;
+            const serverRev =
+              typeof detailsRecord?.currentRevision === "number"
+                ? detailsRecord.currentRevision
+                : activeRevision;
+            const resynced = await this.resyncActiveTools(
+              id,
+              {
+                scopeId: scope.id,
+                baseRevision: serverRev,
+                revision: serverRev + 1,
+                activeToolNames: freshNames,
+              },
+              sig,
+            );
+            activeRevision = resynced.acceptedRevision;
+            activeNameSet = new Set(freshNames);
+            const { activeToolDelta: _dropStale, ...withoutDelta } = res;
+            return this.submitToolResult(
+              id,
+              {
+                ...withoutDelta,
+                uiContext: freshUi,
+                scopeId: scope.id,
+                activeToolNames: freshNames,
+                activeToolRevision: activeRevision,
+              },
+              sig,
+            );
+          }
+          throw error;
+        }
+      },
       submitUserQuestionAnswer: (id, answer, sig) =>
         this.submitUserQuestionAnswer(id, answer, sig),
     });
@@ -478,10 +729,22 @@ export class SpotlightAppClient {
     turnId: string,
     result: HostToolResultRequest,
     signal?: AbortSignal,
-  ): Promise<{ ok: true }> {
-    return this.http.postJson(
+  ): Promise<HostToolResultResponse> {
+    return this.http.postJson<HostToolResultResponse>(
       `/v1/turns/${encodeURIComponent(turnId)}/tool-results`,
       result,
+      signal,
+    );
+  }
+
+  resyncActiveTools(
+    turnId: string,
+    payload: SpotlightActiveToolsResyncRequest,
+    signal?: AbortSignal,
+  ): Promise<SpotlightActiveToolsResyncResponse> {
+    return this.http.postJson<SpotlightActiveToolsResyncResponse>(
+      `/v1/turns/${encodeURIComponent(turnId)}/active-tools`,
+      payload,
       signal,
     );
   }

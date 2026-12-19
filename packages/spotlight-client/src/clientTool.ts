@@ -27,6 +27,13 @@ export interface ClientToolExecutionContext {
   signal?: AbortSignal;
 }
 
+export interface ClientToolEffectOptions {
+  /** Post-execution ready condition names to wait for AFTER the handler runs. */
+  waitFor?: string[];
+  /** Timeout in ms when waiting for post-execution `waitFor` conditions. */
+  timeoutMs?: number;
+}
+
 export interface ClientToolOptions {
   /** Escape hatch for types the build plugin cannot safely infer. */
   schema?: ClientToolSchemaOverride;
@@ -55,6 +62,15 @@ export interface ClientToolOptions {
    * current UI context.
    */
   when?: (uiContext: Record<string, unknown>) => boolean;
+  /**
+   * Pre-execution readiness requirement(s). Must resolve ready BEFORE this tool
+   * is visible or executed.
+   */
+  requiresReady?: string | string[];
+  /**
+   * Post-execution effect wait configuration (only awaited AFTER this tool runs).
+   */
+  effects?: ClientToolEffectOptions;
 }
 
 export interface GeneratedClientToolMeta extends ClientToolOptions {
@@ -119,13 +135,17 @@ export function defineClientTool<TInput = void, TOutput = void>(
       "defineClientTool() requires build metadata. Add spotlightClientTools() to Vite plugins, or provide code transformed by that plugin.",
     );
   }
-  Object.defineProperty(handler, CLIENT_TOOL_META, {
+  const target = Object.prototype.hasOwnProperty.call(handler, CLIENT_TOOL_META)
+    ? ((input: TInput, ctx?: ClientToolExecutionContext) =>
+        handler(input, ctx))
+    : handler;
+  Object.defineProperty(target, CLIENT_TOOL_META, {
     configurable: false,
     enumerable: false,
     value: Object.freeze(options),
     writable: false,
   });
-  return handler as ClientTool<TInput, TOutput>;
+  return target as ClientTool<TInput, TOutput>;
 }
 
 /** Framework/build-tool neutral Tool definition for non-Vite and generated capabilities. */
